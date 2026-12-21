@@ -5,11 +5,11 @@ import { execCommand } from "@getpaseo/plugin/server";
 import { runAcpProvider } from "@getpaseo/plugin/server/acp";
 import type {
   ProviderConnection,
-  ProviderContent,
   ProviderEvent,
   ProviderInput,
   ProviderRegistration,
 } from "@getpaseo/plugin/server/provider";
+import { toWireSteerBlocks } from "./wire-steer";
 import {
   createTransport,
   type Context,
@@ -60,17 +60,6 @@ interface SessionActivityState {
   closed: boolean;
   observer?: ActivityObserver;
   buffered: ActivityObserverEvent[];
-}
-function toWireSteerBlocks(
-  content: readonly ProviderContent[],
-): Array<{ type: "text"; text: string }> | undefined {
-  if (content.length === 0) return undefined;
-  const blocks: Array<{ type: "text"; text: string }> = [];
-  for (const part of content) {
-    if (part.type !== "text") return undefined;
-    blocks.push({ type: "text", text: part.text });
-  }
-  return blocks;
 }
 /** How a session's proxy start ended: the proxy, or why the session opens without one. */
 interface ProxyStart {
@@ -274,6 +263,7 @@ export function provider(
       const starting = new Set<{ controller: AbortController; done: Promise<ProxyStart> }>();
       const listeners = new Set<(e: ProviderEvent) => void>();
       const transports = new Map<string, OwnedTransport>();
+      const sessionCapabilities = new Map<string, readonly string[]>();
       const failures = new Map<string, string>();
       // All host request IDs share the SDK acknowledgement namespace, not only
       // Stop IDs. Reserve before dispatch to reject collisions in either order.
@@ -561,6 +551,7 @@ export function provider(
           forgetReplacement(e.sessionId, e.clientMessageId);
         if (e.type === "session.closed" || e.type === "session.runtime_failed") {
           stopSessionActivity(e.sessionId);
+          sessionCapabilities.delete(e.sessionId);
           replacements.delete(e.sessionId);
         }
         // Paseo validates the import directory before sending session.open.
@@ -597,6 +588,9 @@ export function provider(
           !e.capabilities.includes("session.subsession")
         ) {
           e = { ...e, capabilities: [...e.capabilities, "session.subsession"] };
+        }
+        if (e.type === "session.opened" && !e.parentSessionId) {
+          sessionCapabilities.set(e.sessionId, e.capabilities);
         }
         let openedActivity: { sessionId: string; activity: SessionActivityState } | undefined;
         if (e.type === "session.opened" && e.restoration === "core" && !e.parentSessionId) {
@@ -765,23 +759,37 @@ export function provider(
           if (input.type === "catalog" && input.cwd !== undefined && !isAbsolute(input.cwd))
             return Promise.reject(new Error(invalidCatalogCwd));
           if (!automatic) recovery.userInput(input);
-          if (!automatic && input.type === "session.prompt" && input.prompt.delivery === "steer") {
+          if (
+            !automatic &&
+            input.type === "session.prompt" &&
+            input.prompt.delivery === "steer" &&
+            input.prompt.outputSchema === undefined
+          ) {
             const transport = transports.get(input.sessionId);
             const nativeSessionId = transport?.watch.turn?.nativeSessionId;
             if (
               transport?.usable &&
               nativeSessionId &&
-              transport.canWireSteer(nativeSessionId) &&
-              input.prompt.input.type === "message"
+              transport.canWireSteer(nativeSessionId)
             ) {
-              const acpBlocks = toWireSteerBlocks(input.prompt.input.content);
+              const acpBlocks = toWireSteerBlocks(
+                input.prompt.input,
+                sessionCapabilities.get(input.sessionId) ?? capabilities,
+              );
               if (acpBlocks) {
                 const turnId = transport.watch.turn?.turnId;
                 const clientMessageId = input.prompt.clientMessageId;
-                const userText = acpBlocks.map((block) => block.text).join("\n");
+                const userText = acpBlocks
+                  .filter(
+                    (block): block is { type: "text"; text: string } =>
+                      block.type === "text" && typeof block.text === "string",
+                  )
+                  .map((block) => block.text)
+                  .join("\n");
                 return transport.steerPrompt(nativeSessionId, acpBlocks).then((res) => {
                   if (closed || transports.get(input.sessionId) !== transport) return;
-                  if (res.ok && turnId) {
+                  const activeTurnId = transport.watch.turn?.turnId ?? turnId;
+                  if (res.ok && activeTurnId) {
                     emit({
                       type: "timeline.item",
                       sessionId: input.sessionId,
@@ -796,7 +804,7 @@ export function provider(
                       type: "session.prompt_result",
                       sessionId: input.sessionId,
                       clientMessageId,
-                      result: { type: "steer", turnId },
+                      result: { type: "steer", turnId: activeTurnId },
                     });
                   } else {
                     emit({
@@ -958,6 +966,7 @@ export function provider(
               owned.clear();
               proxies.clear();
               transports.clear();
+              sessionCapabilities.clear();
               failures.clear();
               replacements.clear();
               stops.clear();

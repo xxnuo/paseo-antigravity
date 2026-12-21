@@ -442,24 +442,31 @@ export function createTransport(
     else drainThenClose();
   });
   const usable = () => !closed && !failure && !ending && !exitInfo;
-  const canWireSteer = (nativeSessionId?: string): boolean => {
+  const canWireSteerNow = (nativeSessionId?: string): boolean => {
     if (!usable()) return false;
     const target = nativeSessionId ?? watch.turn?.nativeSessionId;
     if (!target) return false;
     const activePromptId = watch.steerTarget(target);
     return wireSteer.canSteer(target, activePromptId);
   };
-  const steerPrompt = async (
+  const canWireSteer = (nativeSessionId?: string): boolean => {
+    if (!usable()) return false;
+    const target = nativeSessionId ?? watch.turn?.nativeSessionId;
+    if (!target) return false;
+    return canWireSteerNow(target) || wireSteer.hasPendingSteer(target);
+  };
+  let steerTail: Promise<void> = Promise.resolve();
+  const steerPromptOnce = (
     nativeSessionId: string,
     prompt: readonly Record<string, unknown>[],
     options?: { timeoutMs?: number },
   ): Promise<WireSteerResult> => {
-    if (!canWireSteer(nativeSessionId))
-      return { ok: false, error: "Wire steer is not available for this turn." };
+    if (!canWireSteerNow(nativeSessionId))
+      return Promise.resolve({ ok: false, error: "Wire steer is not available for this turn." });
     if (stdin.destroyed)
-      return { ok: false, error: "Antigravity connection is closed." };
+      return Promise.resolve({ ok: false, error: "Antigravity connection is closed." });
     const started = wireSteer.begin(nativeSessionId, prompt, options?.timeoutMs);
-    if (!started.ok) return started;
+    if (!started.ok) return Promise.resolve(started);
     try {
       stdin.write(JSON.stringify(started.frame) + "\n", (error) => {
         if (error) {
@@ -476,6 +483,15 @@ export function createTransport(
       started.writeFailed();
     }
     return started.promise;
+  };
+  const steerPrompt = (
+    nativeSessionId: string,
+    prompt: readonly Record<string, unknown>[],
+    options?: { timeoutMs?: number },
+  ): Promise<WireSteerResult> => {
+    const run = steerTail.then(() => steerPromptOnce(nativeSessionId, prompt, options));
+    steerTail = run.then(() => undefined, () => undefined);
+    return run;
   };
   return {
     stream,

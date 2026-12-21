@@ -1,6 +1,143 @@
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
+import type { ProviderInput } from "@getpaseo/plugin/server/provider";
 
+type PromptInput = Extract<ProviderInput, { type: "session.prompt" }>["prompt"]["input"];
 type Id = string | number;
+
+const REVIEW_LINE_MARKERS = { add: "+", remove: "-", context: " " } as const;
+
+function formatAttachmentHeader(
+  label: string,
+  number: number,
+  title: string,
+  url: string,
+  extras: Array<string | undefined>,
+  body?: string | null,
+): string {
+  const lines = [`${label} #${number}: ${title}`, url];
+  for (const extra of extras) {
+    if (extra) lines.push(extra);
+  }
+  if (body) lines.push("", body);
+  return lines.join("\n");
+}
+
+function renderSteerBlock(
+  part: Extract<PromptInput, { type: "message" }>["content"][number],
+  sessionCapabilities: readonly string[],
+): Record<string, unknown> | undefined {
+  switch (part.type) {
+    case "text":
+      return { type: "text", text: part.text };
+    case "image":
+      if (!sessionCapabilities.includes("prompt.image")) return undefined;
+      return { type: "image", data: part.data, mimeType: part.mimeType };
+    case "uploaded_file":
+      return {
+        type: "text",
+        text: [
+          `Uploaded file: ${part.fileName}`,
+          `Path: ${part.path}`,
+          `MIME: ${part.mimeType}`,
+          `Size: ${part.size} bytes`,
+        ].join("\n"),
+      };
+    case "forge_change_request":
+      return {
+        type: "text",
+        text: formatAttachmentHeader(
+          `${part.forge ?? "github"} PR`,
+          part.number,
+          part.title,
+          part.url,
+          [
+            part.projectPath ? `Project: ${part.projectPath}` : undefined,
+            part.baseRefName ? `Base: ${part.baseRefName}` : undefined,
+            part.headRefName ? `Head: ${part.headRefName}` : undefined,
+          ],
+          part.body,
+        ),
+      };
+    case "github_pr":
+      return {
+        type: "text",
+        text: formatAttachmentHeader(
+          "github PR",
+          part.number,
+          part.title,
+          part.url,
+          [
+            part.baseRefName ? `Base: ${part.baseRefName}` : undefined,
+            part.headRefName ? `Head: ${part.headRefName}` : undefined,
+          ],
+          part.body,
+        ),
+      };
+    case "forge_issue":
+      return {
+        type: "text",
+        text: formatAttachmentHeader(
+          `${part.forge ?? "github"} Issue`,
+          part.number,
+          part.title,
+          part.url,
+          [part.projectPath ? `Project: ${part.projectPath}` : undefined],
+          part.body,
+        ),
+      };
+    case "github_issue":
+      return {
+        type: "text",
+        text: formatAttachmentHeader("github Issue", part.number, part.title, part.url, [], part.body),
+      };
+    case "review": {
+      const lines = [`Paseo review attachment (${part.mode})`, `CWD: ${part.cwd}`];
+      if (part.baseRef) lines.push(`Base: ${part.baseRef}`);
+      part.comments.forEach((comment, index) => {
+        lines.push(
+          "",
+          `Comment ${index + 1}: ${comment.filePath}:${comment.side}:${comment.lineNumber}`,
+          comment.body,
+          comment.context.hunkHeader,
+        );
+        const target = comment.context.targetLine;
+        for (const line of comment.context.lines) {
+          const isTarget =
+            line.oldLineNumber === target.oldLineNumber &&
+            line.newLineNumber === target.newLineNumber &&
+            line.type === target.type &&
+            line.content === target.content;
+          const prefix = isTarget ? "> " : "  ";
+          const oldLn = (line.oldLineNumber?.toString() ?? "-").padStart(2);
+          const newLn = (line.newLineNumber?.toString() ?? "-").padStart(2);
+          lines.push(`${prefix}${oldLn} ${newLn} ${REVIEW_LINE_MARKERS[line.type]}${line.content}`);
+        }
+      });
+      return { type: "text", text: lines.join("\n") };
+    }
+    default:
+      return { type: "text", text: JSON.stringify(part) };
+  }
+}
+
+export function toWireSteerBlocks(
+  input: PromptInput,
+  sessionCapabilities: readonly string[],
+): Array<Record<string, unknown>> | undefined {
+  if (input.type === "command") {
+    if (!sessionCapabilities.includes("prompt.command")) return undefined;
+    const suffix = input.arguments ? ` ${input.arguments}` : "";
+    return [{ type: "text", text: `/${input.name}${suffix}` }];
+  }
+  if (input.content.length === 0) return undefined;
+  const blocks: Array<Record<string, unknown>> = [];
+  for (const part of input.content) {
+    const block = renderSteerBlock(part, sessionCapabilities);
+    if (!block) return undefined;
+    blocks.push(block);
+  }
+  return blocks;
+}
 
 export type WireSteerResult =
   | { ok: true; wireId: string }
@@ -79,6 +216,10 @@ export class WireSteer {
     if (this.sessionId !== nativeSessionId) return false;
     if (this.corePromptId === undefined || this.ownerWireId === undefined) return false;
     return this.ownerWireId === activePromptId;
+  }
+
+  hasPendingSteer(nativeSessionId: string): boolean {
+    return this.pending?.sessionId === nativeSessionId;
   }
 
   observeOutbound(frame: AcpStreamMessage): void {

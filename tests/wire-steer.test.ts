@@ -4,7 +4,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import { createTransport } from "../server/transport.ts";
 import { Watch } from "../server/watch.ts";
-import { WireSteer } from "../server/wire-steer.ts";
+import { WireSteer, toWireSteerBlocks } from "../server/wire-steer.ts";
 
 const makeTransport = (code: string, limits?: { startup: number; cancel: number; quietDiag?: number; stall?: number }) =>
   createTransport(
@@ -37,6 +37,14 @@ rl.on('line', (line) => {
       const prev = activePromptId;
       activePromptId = m.id;
       send({ jsonrpc: '2.0', id: prev, result: { stopReason: 'end_turn', usage: { totalTokens: 10 } } });
+      return;
+    }
+    if (mode === 'slow-happy') {
+      const prev = activePromptId;
+      activePromptId = m.id;
+      setTimeout(() => {
+        send({ jsonrpc: '2.0', id: prev, result: { stopReason: 'end_turn' } });
+      }, 25);
       return;
     }
     if (mode === 'same-batch-settle') {
@@ -504,4 +512,215 @@ test("watch handoffPrompt invariants, cancel deadline after steer, and quiet int
   assert.equal(w2.steerTarget("s"), 1);
   w2.observe("out", { jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId: "other" } } as AcpStreamMessage, 3);
   assert.equal(w2.steerTarget("s"), undefined);
+});
+
+test("toWireSteerBlocks handles commands, images, attachments, empty input, and capability gates", () => {
+  assert.equal(toWireSteerBlocks({ type: "message", content: [] }, ["prompt.image", "prompt.command"]), undefined);
+  assert.equal(
+    toWireSteerBlocks({ type: "command", name: "status", arguments: "brief" }, ["prompt.message"]),
+    undefined,
+  );
+  assert.deepEqual(
+    toWireSteerBlocks({ type: "command", name: "status", arguments: "" }, ["prompt.command"]),
+    [{ type: "text", text: "/status" }],
+  );
+  assert.deepEqual(
+    toWireSteerBlocks({ type: "command", name: "status", arguments: "brief" }, ["prompt.command"]),
+    [{ type: "text", text: "/status brief" }],
+  );
+  assert.equal(
+    toWireSteerBlocks(
+      { type: "message", content: [{ type: "image", data: "AA==", mimeType: "image/png" }] },
+      ["prompt.message"],
+    ),
+    undefined,
+  );
+  assert.deepEqual(
+    toWireSteerBlocks(
+      {
+        type: "message",
+        content: [
+          { type: "text", text: "look" },
+          { type: "image", data: "AA==", mimeType: "image/png" },
+        ],
+      },
+      ["prompt.image"],
+    ),
+    [
+      { type: "text", text: "look" },
+      { type: "image", data: "AA==", mimeType: "image/png" },
+    ],
+  );
+
+  const attachments = toWireSteerBlocks(
+    {
+      type: "message",
+      content: [
+        {
+          type: "uploaded_file",
+          id: "u1",
+          fileName: "a.txt",
+          mimeType: "text/plain",
+          size: 42,
+          path: "/repo/a.txt",
+        },
+        {
+          type: "forge_change_request",
+          mimeType: "application/paseo-forge-change-request",
+          forge: "gitlab",
+          number: 7,
+          title: "Fix bug",
+          url: "https://example.test/mr/7",
+          projectPath: "org/repo",
+          baseRefName: "main",
+          headRefName: "fix",
+          body: "Details",
+        },
+        {
+          type: "forge_change_request",
+          mimeType: "application/paseo-forge-change-request",
+          number: 8,
+          title: "Minimal PR",
+          url: "https://example.test/pr/8",
+        },
+        {
+          type: "github_pr",
+          mimeType: "application/github-pr",
+          number: 9,
+          title: "Legacy PR",
+          url: "https://example.test/pr/9",
+          baseRefName: "main",
+          headRefName: "topic",
+          body: "PR body",
+        },
+        {
+          type: "github_pr",
+          mimeType: "application/github-pr",
+          number: 10,
+          title: "Bare Legacy PR",
+          url: "https://example.test/pr/10",
+        },
+        {
+          type: "forge_issue",
+          mimeType: "application/paseo-forge-issue",
+          forge: "github",
+          number: 11,
+          title: "Bug",
+          url: "https://example.test/issues/11",
+          projectPath: "org/repo",
+          body: "Repro",
+        },
+        {
+          type: "forge_issue",
+          mimeType: "application/paseo-forge-issue",
+          number: 12,
+          title: "Bare Issue",
+          url: "https://example.test/issues/12",
+        },
+        {
+          type: "github_issue",
+          mimeType: "application/github-issue",
+          number: 13,
+          title: "Legacy Issue",
+          url: "https://example.test/issues/13",
+          body: "Issue body",
+        },
+        {
+          type: "review",
+          mimeType: "application/paseo-review",
+          cwd: "/repo",
+          mode: "base",
+          baseRef: "main",
+          comments: [
+            {
+              filePath: "src/a.ts",
+              side: "new",
+              lineNumber: 3,
+              body: "Check null",
+              context: {
+                hunkHeader: "@@ -1,1 +1,2 @@",
+                targetLine: { oldLineNumber: null, newLineNumber: 3, type: "add", content: "x()" },
+                lines: [
+                  { oldLineNumber: 1, newLineNumber: 1, type: "context", content: "a()" },
+                  { oldLineNumber: 2, newLineNumber: null, type: "remove", content: "b()" },
+                  { oldLineNumber: null, newLineNumber: 3, type: "add", content: "x()" },
+                ],
+              },
+            },
+          ],
+        },
+        {
+          type: "review",
+          mimeType: "application/paseo-review",
+          cwd: "/repo",
+          mode: "uncommitted",
+          comments: [],
+        },
+        { type: "custom_unknown", foo: "bar" } as unknown as Extract<
+          Parameters<typeof toWireSteerBlocks>[0],
+          { type: "message" }
+        >["content"][number],
+      ],
+    },
+    ["prompt.message"],
+  );
+  assert.ok(attachments && attachments.length === 11);
+  assert.match(String(attachments[0]?.text), /Uploaded file: a\.txt/);
+  assert.match(String(attachments[1]?.text), /gitlab PR #7: Fix bug[\s\S]*Project: org\/repo[\s\S]*Base: main[\s\S]*Head: fix[\s\S]*Details/);
+  assert.match(String(attachments[2]?.text), /github PR #8: Minimal PR/);
+  assert.match(String(attachments[3]?.text), /github PR #9: Legacy PR[\s\S]*Base: main[\s\S]*Head: topic[\s\S]*PR body/);
+  assert.match(String(attachments[4]?.text), /github PR #10: Bare Legacy PR/);
+  assert.match(String(attachments[5]?.text), /github Issue #11: Bug[\s\S]*Project: org\/repo[\s\S]*Repro/);
+  assert.match(String(attachments[6]?.text), /github Issue #12: Bare Issue/);
+  assert.match(String(attachments[7]?.text), /github Issue #13: Legacy Issue[\s\S]*Issue body/);
+  assert.match(String(attachments[8]?.text), /Paseo review attachment \(base\)[\s\S]*Base: main[\s\S]*>  -  3 \+x\(\)/);
+  assert.match(String(attachments[9]?.text), /Paseo review attachment \(uncommitted\)/);
+  assert.equal(attachments[10]?.text, '{"type":"custom_unknown","foo":"bar"}');
+});
+
+test("back-to-back concurrent steerPrompt calls serialize cleanly and fail cleanly if predecessor cancels", async () => {
+  // 1) Happy serialized pair while steer #1 is still in flight
+  {
+    const t = makeCli("slow-happy");
+    const writer = t.stream.writable.getWriter();
+    const reader = t.stream.readable.getReader();
+    try {
+      t.watch.startTurn("turn-c", 0);
+      await writer.write({ jsonrpc: "2.0", id: 10, method: "session/prompt", params: { sessionId: "s", prompt: [] } } as AcpStreamMessage);
+      await readNext(reader);
+      const p1 = t.steerPrompt("s", [{ type: "text", text: "first" }]);
+      await sleep(5);
+      assert.equal(t.canWireSteer("s"), true);
+      const p2 = t.steerPrompt("s", [{ type: "text", text: "second" }]);
+      const [r1, r2] = await Promise.all([p1, p2]);
+      assert.deepEqual(r1, { ok: true, wireId: "agy-steer:1" });
+      assert.deepEqual(r2, { ok: true, wireId: "agy-steer:2" });
+      assert.equal(t.watch.steerTarget("s"), "agy-steer:2");
+    } finally {
+      writer.releaseLock();
+      reader.releaseLock();
+      await t.close();
+    }
+  }
+
+  // 2) Predecessor cancelled during steer #1 causes queued steer #2 to return ok: false
+  {
+    const t = makeCli("pred-cancelled");
+    const writer = t.stream.writable.getWriter();
+    const reader = t.stream.readable.getReader();
+    try {
+      t.watch.startTurn("turn-cancel", 0);
+      await writer.write({ jsonrpc: "2.0", id: 11, method: "session/prompt", params: { sessionId: "s", prompt: [] } } as AcpStreamMessage);
+      await readNext(reader);
+      const p1 = t.steerPrompt("s", [{ type: "text", text: "first" }]);
+      const p2 = t.steerPrompt("s", [{ type: "text", text: "second" }]);
+      const [r1, r2] = await Promise.all([p1, p2]);
+      assert.equal(r1.ok, false);
+      assert.equal(r2.ok, false);
+    } finally {
+      writer.releaseLock();
+      reader.releaseLock();
+      await t.close();
+    }
+  }
 });

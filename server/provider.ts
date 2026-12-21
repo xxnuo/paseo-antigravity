@@ -590,6 +590,14 @@ export function provider(
           transports.delete(e.sessionId);
           failures.delete(e.sessionId);
         }
+        if (
+          e.type === "session.opened" &&
+          !e.parentSessionId &&
+          subsessionEnabled &&
+          !e.capabilities.includes("session.subsession")
+        ) {
+          e = { ...e, capabilities: [...e.capabilities, "session.subsession"] };
+        }
         let openedActivity: { sessionId: string; activity: SessionActivityState } | undefined;
         if (e.type === "session.opened" && e.restoration === "core" && !e.parentSessionId) {
           const history = openRequest?.history ?? "skip";

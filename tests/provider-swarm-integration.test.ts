@@ -605,6 +605,12 @@ test("provider emits subagent and swarm worker subsessions after parent open, re
 
   const parentOpenIndex = events.findIndex((e) => e.type === "session.opened" && e.sessionId === "s");
   assert.ok(parentOpenIndex >= 0);
+  const parentOpen = events[parentOpenIndex];
+  assert.ok(parentOpen?.type === "session.opened");
+  assert.ok(
+    parentOpen.capabilities.includes("session.subsession"),
+    "parent session.opened must advertise session.subsession so Paseo accepts child sessions",
+  );
   const childIndices = events
     .map((e, i) => ("sessionId" in e && (e.sessionId === subagentId || e.sessionId === workerId) ? i : -1))
     .filter((i) => i >= 0);

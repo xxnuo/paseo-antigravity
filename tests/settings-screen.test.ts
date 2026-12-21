@@ -4,6 +4,7 @@ import { registerHooks } from "node:module";
 import React, { type ReactElement, type ReactNode } from "react";
 import type { PluginSurfaceProps, SettingsState } from "@getpaseo/plugin/client";
 import type {
+  localActivitySettingsSchema,
   mcpLazyProxySettingsSchema,
   stallRecoverySettingsSchema,
   usageQuotaSettingsSchema,
@@ -13,11 +14,13 @@ import type {
 type MockRecoveryState = SettingsState<typeof stallRecoverySettingsSchema>;
 type MockUsageState = SettingsState<typeof usageQuotaSettingsSchema>;
 type MockMcpState = SettingsState<typeof mcpLazyProxySettingsSchema>;
+type MockLocalActivityState = SettingsState<typeof localActivitySettingsSchema>;
 interface ClientHarness {
   settingsState: MockRecoveryState;
   usageSettingsState?: MockUsageState;
   // Defaults to ready and off: one extra switch after the other two sections.
   mcpSettingsState?: MockMcpState;
+  localActivitySettingsState?: MockLocalActivityState;
   toasts: Array<{ message: string; variant?: string }>;
   locale: string;
 }
@@ -27,6 +30,8 @@ const g = globalThis as unknown as { __paseoClientTestHarness?: ClientHarness; R
 g.React = React;
 const CLIENT_ENTRY_PATH = "../index.client.tsx";
 const SETTINGS_SCREEN_PATH = "../client/settings-screen.tsx";
+const SWARM_BOARD_PANEL_PATH = "../client/swarm-board-panel.tsx";
+const SWARM_PILL_PATH = "../client/swarm-pill.tsx";
 
 type ClientContributeFn = (client: {
   addSettingsScreen(contrib: { id: string; icon: unknown; title: unknown; Component: unknown }): () => void;
@@ -65,6 +70,7 @@ registerHooks({
         format: "module",
         source: `
           export const Loading = "Loading";
+          export const ScrollView = "ScrollView";
           export const SettingsSection = "SettingsSection";
           export const SettingsCard = "SettingsCard";
           export const SettingsSwitch = "SettingsSwitch";
@@ -133,7 +139,22 @@ registerHooks({
                 reload: async () => {},
               };
             }
+            if (definition?.id === "local-activity") {
+              return harness.localActivitySettingsState ?? {
+                status: "ready",
+                revision: "activity-rev-default",
+                values: { enabled: true },
+                saving: false,
+                saveError: null,
+                save: async () => true,
+                reset: async () => true,
+                reload: async () => {},
+              };
+            }
             return harness.settingsState;
+          }
+          export function useSubscription(_contract, _input, _onEvent) {
+            return { status: "connecting" };
           }
         `,
       };
@@ -370,6 +391,14 @@ test("settings screen renders loading, error, and invalid states including reset
   g.__paseoClientTestHarness = {
     locale: "en",
     toasts: [],
+    localActivitySettingsState: {
+      status: "loading",
+      saving: false,
+      saveError: null,
+      save: async () => false,
+      reset: async () => false,
+      reload: async () => {},
+    },
     mcpSettingsState: {
       status: "loading",
       saving: false,
@@ -417,7 +446,7 @@ test("settings screen renders loading, error, and invalid states including reset
     },
   };
   tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
-  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 2);
+  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 3);
   const errActions = findAll(tree, (n) => n.type === "SettingsAction");
   assert.equal(errActions.length, 1);
   assert.equal(errActions[0]!.props.hint, "daemon disconnected");
@@ -512,11 +541,12 @@ test("settings screen ready state hides inputs when off, validates drafts, saves
 
   let tree = renderer.render(React.createElement(PluginSettingsScreen, surfaceProps));
   const switches = findAll(tree, (n) => n.type === "SettingsSwitch");
-  // usage-quota, stall-recovery, then the lazy-proxy switch (off by default).
-  assert.equal(switches.length, 3);
+  // usage-quota, stall-recovery, lazy-proxy (off by default), then local-activity (on by default).
+  assert.equal(switches.length, 4);
   assert.equal(switches[0]!.props.value, true);
   assert.equal(switches[1]!.props.value, false);
   assert.equal(switches[2]!.props.value, false);
+  assert.equal(switches[3]!.props.value, true);
   assert.equal(findAll(tree, (n) => n.type === "SettingsInput").length, 0);
 
   // Toggle stall recovery enabled on -> immediate save with current revision.
@@ -535,7 +565,7 @@ test("settings screen ready state hides inputs when off, validates drafts, saves
   };
   tree = renderer.render(React.createElement(PluginSettingsScreen, surfaceProps));
   const cards = findAll(tree, (n) => n.type === "SettingsCard");
-  assert.equal(cards.length, 3);
+  assert.equal(cards.length, 4);
   assert.deepEqual(
     cards[0]!.children.map((c) => (typeof c === "string" ? c : c.type)),
     ["SettingsSwitch"],
@@ -640,7 +670,7 @@ test("usage quota section toggles independently and handles error, saveError, fa
   };
   let tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
   assert.equal(findAll(tree, (n) => n.type === "Loading").length, 1);
-  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 2);
+  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 3);
 
   g.__paseoClientTestHarness = {
     locale: "en",
@@ -666,7 +696,7 @@ test("usage quota section toggles independently and handles error, saveError, fa
   };
   tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
   assert.equal(findAll(tree, (n) => n.type === "Loading").length, 1);
-  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 2);
+  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 3);
 
   // 2) Usage error branch shows reload action while stall-recovery remains usable.
   g.__paseoClientTestHarness = {
@@ -695,7 +725,7 @@ test("usage quota section toggles independently and handles error, saveError, fa
     },
   };
   tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
-  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 2);
+  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 3);
   const usageErrAction = findAll(tree, (n) => n.type === "SettingsAction")[0]!;
   assert.equal(usageErrAction.props.hint, "usage store unreachable");
   (usageErrAction.props.onPress as () => void)();
@@ -790,7 +820,7 @@ test("usage quota section toggles independently and handles error, saveError, fa
     },
   };
   tree = renderer.render(React.createElement(PluginSettingsScreen, surfaceProps));
-  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 2);
+  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 3);
   const actions = findAll(tree, (n) => n.type === "SettingsAction");
   assert.equal(actions.length, 2);
   await (actions[0]!.props.onPress as () => Promise<void>)();
@@ -943,4 +973,328 @@ test("lazy proxy section toggles, validates the direct tool list, saves it and r
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(resets, 1);
   assert.equal(g.__paseoClientTestHarness.toasts.length, 1);
+});
+
+test("local activity section handles loading, error, invalid, and ready toggle states", async () => {
+  const { PluginSettingsScreen } = (await import(SETTINGS_SCREEN_PATH)) as {
+    PluginSettingsScreen: SettingsScreenComponent;
+  };
+  const recoveryOff: MockRecoveryState = {
+    status: "ready",
+    revision: "rev-1",
+    values: { enabled: false, stallTimeoutSeconds: 300, maxContinuations: 3 },
+    saving: false,
+    saveError: null,
+    save: async () => true,
+    reset: async () => true,
+    reload: async () => {},
+  };
+
+  // Loading
+  g.__paseoClientTestHarness = {
+    locale: "en",
+    toasts: [],
+    settingsState: recoveryOff,
+    localActivitySettingsState: {
+      status: "loading",
+      saving: false,
+      saveError: null,
+      save: async () => false,
+      reset: async () => false,
+      reload: async () => {},
+    },
+  };
+  let tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
+  assert.equal(findAll(tree, (n) => n.type === "Loading").length, 1);
+  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 3);
+
+  // Error
+  let reloads = 0;
+  g.__paseoClientTestHarness = {
+    locale: "zh-CN",
+    toasts: [],
+    settingsState: recoveryOff,
+    localActivitySettingsState: {
+      status: "error",
+      error: "activity store offline",
+      saving: false,
+      saveError: null,
+      save: async () => false,
+      reset: async () => false,
+      reload: async () => {
+        reloads++;
+      },
+    },
+  };
+  tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
+  assert.ok(findAll(tree, (n) => n.type === "SettingsSection").some((n) => n.props.title === "本地协作活动监控"));
+  const errAction = findAll(tree, (n) => n.type === "SettingsAction")[0]!;
+  assert.equal(errAction.props.hint, "activity store offline");
+  (errAction.props.onPress as () => void)();
+  assert.equal(reloads, 1);
+
+  // Invalid + reset success + saveError banner
+  let resets = 0;
+  g.__paseoClientTestHarness = {
+    locale: "en",
+    toasts: [],
+    settingsState: recoveryOff,
+    localActivitySettingsState: {
+      status: "invalid",
+      revision: "a-bad",
+      error: "enabled must be boolean",
+      saving: false,
+      saveError: "conflict",
+      save: async () => false,
+      reset: async () => {
+        resets++;
+        return true;
+      },
+      reload: async () => {
+        reloads++;
+      },
+    },
+  };
+  tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
+  const invalidActions = findAll(tree, (n) => n.type === "SettingsAction");
+  assert.equal(invalidActions.length, 2);
+  await (invalidActions[0]!.props.onPress as () => Promise<void>)();
+  assert.equal(resets, 1);
+  assert.equal(g.__paseoClientTestHarness.toasts.length, 1);
+  const bannerReload = findAll(tree, (n) => n.type === "Pressable")[0]!;
+  (bannerReload.props.onPress as () => void)();
+  assert.equal(reloads, 2);
+
+  // Ready toggle success and failure
+  const saved: Array<{ values: unknown; revision: string }> = [];
+  let saveOk = true;
+  g.__paseoClientTestHarness = {
+    locale: "en",
+    toasts: [],
+    settingsState: recoveryOff,
+    localActivitySettingsState: {
+      status: "ready",
+      revision: "a-1",
+      values: { enabled: true },
+      saving: false,
+      saveError: null,
+      save: async (values, revision) => {
+        saved.push({ values, revision });
+        return saveOk;
+      },
+      reset: async () => true,
+      reload: async () => {
+        reloads++;
+      },
+    },
+  };
+  const renderer = createRenderer();
+  tree = renderer.render(React.createElement(PluginSettingsScreen, surfaceProps));
+  const activitySwitch = findAll(tree, (n) => n.type === "SettingsSwitch")[3]!;
+  assert.equal(activitySwitch.props.value, true);
+  await (activitySwitch.props.onValueChange as (v: boolean) => Promise<void>)(false);
+  assert.deepEqual(saved[0], { values: { enabled: false }, revision: "a-1" });
+  assert.match(g.__paseoClientTestHarness.toasts[0]!.message, /disabled/i);
+
+  saveOk = false;
+  g.__paseoClientTestHarness.toasts = [];
+  g.__paseoClientTestHarness.localActivitySettingsState = {
+    ...g.__paseoClientTestHarness.localActivitySettingsState!,
+    saveError: "Revision conflict",
+  };
+  tree = renderer.render(React.createElement(PluginSettingsScreen, surfaceProps));
+  const switchAfterErr = findAll(tree, (n) => n.type === "SettingsSwitch")[3]!;
+  await (switchAfterErr.props.onValueChange as (v: boolean) => Promise<void>)(true);
+  assert.equal(g.__paseoClientTestHarness.toasts.length, 0);
+  assert.ok(textContent(tree).includes("Revision conflict"));
+  (findAll(tree, (n) => n.type === "Pressable")[0]!.props.onPress as () => void)();
+  assert.equal(reloads, 3);
+});
+
+test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill popover actions", async () => {
+  const { SwarmBoardView } = (await import(SWARM_BOARD_PANEL_PATH)) as {
+    SwarmBoardView: (props: Record<string, unknown>) => ReactElement | null;
+  };
+  const { SwarmPillView } = (await import(SWARM_PILL_PATH)) as {
+    SwarmPillView: (props: Record<string, unknown>) => ReactElement | null;
+  };
+  g.__paseoClientTestHarness = {
+    locale: "en",
+    toasts: [],
+    settingsState: {
+      status: "ready",
+      revision: "r",
+      values: { enabled: false, stallTimeoutSeconds: 300, maxContinuations: 3 },
+      saving: false,
+      saveError: null,
+      save: async () => true,
+      reset: async () => true,
+      reload: async () => {},
+    },
+  };
+
+  // Loading / error / disabled / inactive states on board
+  let boardTree = createRenderer().render(
+    React.createElement(SwarmBoardView, { theme: surfaceProps.theme, layout: surfaceProps.layout, loading: true }),
+  );
+  assert.equal(findAll(boardTree, (n) => n.type === "Loading").length, 1);
+
+  boardTree = createRenderer().render(
+    React.createElement(SwarmBoardView, {
+      theme: surfaceProps.theme,
+      layout: surfaceProps.layout,
+      errorMessage: "stream failed",
+    }),
+  );
+  assert.ok(textContent(boardTree).includes("stream failed"));
+
+  boardTree = createRenderer().render(
+    React.createElement(SwarmBoardView, {
+      theme: surfaceProps.theme,
+      layout: surfaceProps.layout,
+      event: { status: "disabled" },
+    }),
+  );
+  assert.ok(textContent(boardTree).includes("Local activity monitoring is disabled"));
+
+  boardTree = createRenderer().render(
+    React.createElement(SwarmBoardView, {
+      theme: surfaceProps.theme,
+      layout: surfaceProps.layout,
+      event: { status: "inactive" },
+    }),
+  );
+  assert.ok(textContent(boardTree).includes("No active swarm"));
+
+  // Active snapshot with plan, members, subagents, truncated board
+  const activeEvent = {
+    status: "active" as const,
+    snapshot: {
+      swarmId: "s1",
+      title: "Build Feature",
+      backend: "antigravity",
+      plan: {
+        goal: { title: "Ship UI", line: "Implement board and pill" },
+        tasks: { t1: "Settings section" },
+        threads: [{ id: "th1", title: "Client", goal: "UI components", tasks: ["t1"] }],
+      },
+      members: [
+        { name: "ui", conversationId: "c1", role: "author", model: "opus", workspaceMode: "share", phase: "working" as const, killed: false, lastReadSeq: 4, task: "Build panel" },
+        { name: "qa", conversationId: "c2", phase: "waiting" as const, killed: false },
+      ],
+      board: [
+        { seq: 1, agent: "ui", text: "First update", time: "2026-12-21T03:00:00Z", kind: "status" },
+        { seq: 2, agent: "qa", text: "Second update", time: "2026-12-21T03:01:00Z" },
+      ],
+      totalBoardCount: 10,
+      boardTruncated: true,
+      subagents: [{ conversationId: "sub1", role: "explorer", typeName: "research", status: "running" as const, prompt: "Inspect files" }],
+      updatedAt: "2026-12-21T03:01:00Z",
+    },
+  };
+
+  const boardRenderer = createRenderer();
+  boardTree = boardRenderer.render(
+    React.createElement(SwarmBoardView, { theme: surfaceProps.theme, layout: surfaceProps.layout, event: activeEvent }),
+  );
+  const fullBoardText = textContent(boardTree);
+  assert.ok(fullBoardText.includes("Build Feature"));
+  assert.ok(fullBoardText.includes("Ship UI"));
+  assert.ok(fullBoardText.includes("Settings section"));
+  assert.ok(fullBoardText.includes("explorer"));
+  assert.ok(fullBoardText.includes("Showing latest 2 of 10 posts."));
+  assert.ok(fullBoardText.indexOf("Second update") < fullBoardText.indexOf("First update"));
+
+  // Toggle sort order to oldest first and filter by agent "ui"
+  const pressables = findAll(boardTree, (n) => n.type === "Pressable");
+  (pressables[0]!.props.onPress as () => void)(); // sort button
+  boardTree = boardRenderer.render(
+    React.createElement(SwarmBoardView, { theme: surfaceProps.theme, layout: surfaceProps.layout, event: activeEvent }),
+  );
+  const oldestText = textContent(boardTree);
+  assert.ok(oldestText.indexOf("First update") < oldestText.indexOf("Second update"));
+  const uiFilter = findAll(boardTree, (n) => n.type === "Pressable").find((n) => textContent(n.children).trim() === "ui")!;
+  (uiFilter.props.onPress as () => void)();
+  boardTree = boardRenderer.render(
+    React.createElement(SwarmBoardView, { theme: surfaceProps.theme, layout: surfaceProps.layout, event: activeEvent }),
+  );
+  const filteredText = textContent(boardTree);
+  assert.ok(filteredText.includes("First update"));
+  assert.ok(!filteredText.includes("Second update"));
+
+  // Pill returns null when loading, error, disabled, inactive, or zero live members/subagents
+  assert.equal(createRenderer().render(React.createElement(SwarmPillView, { theme: surfaceProps.theme, layout: surfaceProps.layout, loading: true })).length, 0);
+  assert.equal(createRenderer().render(React.createElement(SwarmPillView, { theme: surfaceProps.theme, layout: surfaceProps.layout, errorMessage: "err" })).length, 0);
+  assert.equal(createRenderer().render(React.createElement(SwarmPillView, { theme: surfaceProps.theme, layout: surfaceProps.layout, event: { status: "disabled" } })).length, 0);
+  assert.equal(createRenderer().render(React.createElement(SwarmPillView, { theme: surfaceProps.theme, layout: surfaceProps.layout, event: { status: "inactive" } })).length, 0);
+  assert.equal(
+    createRenderer().render(
+      React.createElement(SwarmPillView, {
+        theme: surfaceProps.theme,
+        layout: surfaceProps.layout,
+        event: {
+          status: "active",
+          snapshot: {
+            members: [{ name: "done", conversationId: "c9", phase: "killed", killed: true }],
+            board: [],
+            totalBoardCount: 0,
+            boardTruncated: false,
+            subagents: [{ conversationId: "s9", status: "closed" }],
+            updatedAt: "2026-12-21T03:00:00Z",
+          },
+        },
+      }),
+    ).length,
+    0,
+  );
+
+  // Active pill shows Swarm · 1/2, expands popover, and triggers onOpenBoard
+  let opened = 0;
+  const pillRenderer = createRenderer();
+  let pillTree = pillRenderer.render(
+    React.createElement(SwarmPillView, {
+      theme: surfaceProps.theme,
+      layout: surfaceProps.layout,
+      event: activeEvent,
+      onOpenBoard: () => {
+        opened++;
+      },
+    }),
+  );
+  assert.ok(textContent(pillTree).includes("Swarm · 1/2"));
+  (findAll(pillTree, (n) => n.type === "Pressable")[0]!.props.onPress as () => void)();
+  pillTree = pillRenderer.render(
+    React.createElement(SwarmPillView, {
+      theme: surfaceProps.theme,
+      layout: surfaceProps.layout,
+      event: activeEvent,
+      onOpenBoard: () => {
+        opened++;
+      },
+    }),
+  );
+  assert.ok(textContent(pillTree).includes("Second update"));
+  const openBtn = findAll(pillTree, (n) => n.type === "Pressable")[1]!;
+  (openBtn.props.onPress as () => void)();
+  assert.equal(opened, 1);
+
+  // Subagents-only pill shows Agents · 1/1
+  const subOnlyTree = createRenderer().render(
+    React.createElement(SwarmPillView, {
+      theme: surfaceProps.theme,
+      layout: surfaceProps.layout,
+      event: {
+        status: "active",
+        snapshot: {
+          members: [],
+          board: [],
+          totalBoardCount: 0,
+          boardTruncated: false,
+          subagents: [{ conversationId: "sub1", status: "running" }],
+          updatedAt: "2026-12-21T03:00:00Z",
+        },
+      },
+    }),
+  );
+  assert.ok(textContent(subOnlyTree).includes("Agents · 1/1"));
 });

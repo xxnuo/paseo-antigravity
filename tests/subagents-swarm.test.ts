@@ -1484,3 +1484,96 @@ test("lifecycle edge cases: depth cap, invocation update, non-ancestor sender, c
   assert.doesNotMatch(JSON.stringify(txWakeEvents), /NEVER_SHOW/);
   await txWakeObs.onClose();
 });
+
+test("syncSwarmMembers propagates worktree workspace as cwd and updates hidden worker cwd before open", async () => {
+  const ws = await makeWorkspace("swarm-workspace-cwd");
+  const rootId = "root-ws-cwd";
+  const events: ActivityObserverEvent[] = [];
+  await writeJsonl(transcriptFile(ws.appDataDir, rootId), []);
+  await writeSwarmJson(swarmFile(ws.appDataDir, rootId, "members.json"), {
+    members: {
+      w1: {
+        conversation_id: "sw-w1",
+        role: "author",
+        workspace_mode: "share",
+        workspace: "/worktrees/swarm-w1",
+        phase: "working",
+        killed: false,
+      },
+      w2: {
+        conversation_id: "sw-w2",
+        role: "reader",
+        phase: "waiting",
+        killed: false,
+      },
+      w3: {
+        conversation_id: "sw-w3",
+        role: "seeded-hidden",
+        phase: "waiting",
+        killed: false,
+      },
+    },
+  });
+
+  // Start disabled so seedBaseline keeps workers in hidden state, then update w3's workspace before enabling.
+  let enabled = false;
+  const obs = createAntigravityActivityObserver(
+    {
+      sessionId: "p-ws-cwd",
+      nativeSessionId: rootId,
+      cwd: ws.cwd,
+      launch: ws.launch,
+      history: "skip",
+      emit: (e) => events.push(e),
+    },
+    { enabled: () => enabled, pollIntervalMs: 20 },
+  )!;
+  await obs.onReady();
+  await writeSwarmJson(swarmFile(ws.appDataDir, rootId, "members.json"), {
+    members: {
+      w1: {
+        conversation_id: "sw-w1",
+        role: "author",
+        workspace_mode: "share",
+        workspace: "/worktrees/swarm-w1",
+        phase: "working",
+        killed: false,
+      },
+      w2: {
+        conversation_id: "sw-w2",
+        role: "reader",
+        phase: "waiting",
+        killed: false,
+      },
+      w3: {
+        conversation_id: "sw-w3",
+        role: "seeded-hidden",
+        workspace: "/worktrees/swarm-w3-updated",
+        phase: "waiting",
+        killed: false,
+      },
+    },
+  });
+  enabled = true;
+  obs.setEnabled(true);
+
+  await waitFor(
+    () =>
+      events.some((e) => e.type === "session.opened" && e.sessionId === "sw-w1") &&
+      events.some((e) => e.type === "session.opened" && e.sessionId === "sw-w2") &&
+      events.some((e) => e.type === "session.opened" && e.sessionId === "sw-w3"),
+  );
+  await obs.onClose();
+
+  const opened = (id: string) =>
+    events.find((e) => e.type === "session.opened" && e.sessionId === id);
+  const w1 = opened("sw-w1");
+  const w2 = opened("sw-w2");
+  const w3 = opened("sw-w3");
+  assert.ok(w1 && w1.type === "session.opened");
+  assert.ok(w2 && w2.type === "session.opened");
+  assert.ok(w3 && w3.type === "session.opened");
+  assert.equal(w1.cwd, "/worktrees/swarm-w1");
+  assert.equal(w2.cwd, ws.cwd);
+  assert.equal(w3.cwd, "/worktrees/swarm-w3-updated");
+});

@@ -22,7 +22,9 @@ interface ClientHarness {
   mcpSettingsState?: MockMcpState;
   localActivitySettingsState?: MockLocalActivityState;
   subscriptionInputs?: unknown[];
+  subscriptionCalls?: unknown[];
   subscriptionEvent?: unknown;
+  lastSubscriptionOnEvent?: (event: unknown) => void;
   toasts: Array<{ message: string; variant?: string }>;
   locale: string;
 }
@@ -162,6 +164,12 @@ registerHooks({
             const harness = globalThis.__paseoClientTestHarness;
             const key = JSON.stringify(input);
             if (!harness?.__seenSubKeys) harness && (harness.__seenSubKeys = new Set());
+            if (harness?.subscriptionCalls) {
+              harness.subscriptionCalls.push(input);
+            }
+            if (typeof onEvent === "function" && harness) {
+              harness.lastSubscriptionOnEvent = onEvent;
+            }
             const seenKey = key;
             if (harness?.subscriptionInputs && !harness.__seenSubKeys.has(seenKey)) {
               harness.__seenSubKeys.add(seenKey);
@@ -1372,6 +1380,10 @@ test("SwarmBoardPanel and SwarmPillItem match 0.22.0 subscription, layout, Compo
       panelId: string;
       ComposerPillComponent?: unknown;
       useWorkspaceLayoutHook?: (workspaceId: string) => { open(target: unknown, options?: unknown): void };
+      useAgentHook?: (
+        ref: string,
+        selector?: (agent: { provider?: string | null }) => string | null,
+      ) => string | { provider?: string | null } | null | undefined;
     }) => (props: Record<string, unknown>) => ReactElement | null;
   };
   const { swarmWatch } = await import("../shared/swarm.ts");
@@ -1440,11 +1452,13 @@ test("SwarmBoardPanel and SwarmPillItem match 0.22.0 subscription, layout, Compo
   });
 
   g.__paseoClientTestHarness.subscriptionInputs = [];
+  g.__paseoClientTestHarness.subscriptionCalls = [];
   const emptyPill = createRenderer().render(
     React.createElement(PillItem, { ...surfaceProps, workspaceId: "ws-1", agentId: "" }),
   );
   assert.equal(emptyPill.length, 0);
   assert.equal(g.__paseoClientTestHarness.subscriptionInputs!.length, 0);
+  assert.equal(g.__paseoClientTestHarness.subscriptionCalls!.length, 0);
 
   const pillTree = createRenderer().render(
     React.createElement(PillItem, {
@@ -1458,6 +1472,8 @@ test("SwarmBoardPanel and SwarmPillItem match 0.22.0 subscription, layout, Compo
   );
   assert.ok(layoutCalls.length > 0 && layoutCalls.every((id) => id === "ws-9"));
   assert.deepEqual(g.__paseoClientTestHarness.subscriptionInputs, [{ agentId: "agent-99" }]);
+  const callCountBeforePopover = g.__paseoClientTestHarness.subscriptionCalls!.length;
+  assert.ok(callCountBeforePopover > 0);
   const pillNode = findAll(pillTree, (n) => n.type === "ComposerPill")[0]!;
   assert.equal(pillNode.props.icon, "Network");
   assert.equal(pillNode.props.label, "Swarm · 1/1");
@@ -1467,7 +1483,8 @@ test("SwarmBoardPanel and SwarmPillItem match 0.22.0 subscription, layout, Compo
   (pillNode.props.onPress as () => void)();
   assert.equal(typeof capturedPopover, "function");
 
-  const popoverTree = createRenderer().render(
+  const popoverRenderer = createRenderer();
+  let popoverTree = popoverRenderer.render(
     React.createElement(capturedPopover!, {
       ...surfaceProps,
       workspaceId: "ws-9",
@@ -1478,7 +1495,30 @@ test("SwarmBoardPanel and SwarmPillItem match 0.22.0 subscription, layout, Compo
       openScreen: () => {},
     }),
   );
+  assert.equal(g.__paseoClientTestHarness.subscriptionCalls!.length, callCountBeforePopover);
   assert.ok(textContent(popoverTree).includes("Wired"));
+  // Pushing a live update through the single parent subscription refreshes the open popover.
+  g.__paseoClientTestHarness.lastSubscriptionOnEvent?.({
+    status: "active",
+    snapshot: {
+      ...activeEvent.snapshot,
+      board: [{ seq: 2, agent: "integrator", text: "Live update in popover", time: "2026-12-21T03:02:00Z" }],
+      totalBoardCount: 2,
+    },
+  });
+  popoverTree = popoverRenderer.render(
+    React.createElement(capturedPopover!, {
+      ...surfaceProps,
+      workspaceId: "ws-9",
+      agentId: "agent-99",
+      close: () => {
+        popoverClosed++;
+      },
+      openScreen: () => {},
+    }),
+  );
+  assert.ok(textContent(popoverTree).includes("Live update in popover"));
+  assert.equal(g.__paseoClientTestHarness.subscriptionCalls!.length, callCountBeforePopover);
   const openBoardBtn = findAll(popoverTree, (n) => n.type === "Pressable")[0]!;
   (openBoardBtn.props.onPress as () => void)();
   assert.deepEqual(openCalls, [
@@ -1488,4 +1528,69 @@ test("SwarmBoardPanel and SwarmPillItem match 0.22.0 subscription, layout, Compo
     },
   ]);
   assert.equal(popoverClosed, 1);
+
+  // Foreign providers skip mounting/subscribing when useAgentHook reports another provider.
+  for (const foreignProvider of [
+    "pi",
+    { provider: "codex" },
+  ]) {
+    g.__paseoClientTestHarness = {
+      locale: "en",
+      toasts: [],
+      subscriptionInputs: [],
+      subscriptionCalls: [],
+      subscriptionEvent: activeEvent,
+      settingsState: g.__paseoClientTestHarness.settingsState,
+    };
+    const ForeignPill = createSwarmPillItem({
+      contract: swarmWatch,
+      panelId: "swarm-board",
+      ComposerPillComponent: (props: Record<string, unknown>) =>
+        React.createElement("ComposerPill", props),
+      useAgentHook: (_ref, selector) =>
+        typeof foreignProvider === "string"
+          ? foreignProvider
+          : selector
+            ? selector(foreignProvider)
+            : foreignProvider,
+    });
+    const tree = createRenderer().render(
+      React.createElement(ForeignPill, { ...surfaceProps, workspaceId: "ws-f", agentId: "agent-foreign" }),
+    );
+    assert.equal(tree.length, 0);
+    assert.equal(g.__paseoClientTestHarness.subscriptionCalls!.length, 0);
+  }
+
+  // Owned providers (default, custom prefix) and unknown/null snapshot still subscribe normally.
+  for (const agentValue of [
+    "better-paseo-antigravity",
+    "better-paseo-antigravity-custom",
+    null,
+  ]) {
+    g.__paseoClientTestHarness = {
+      locale: "en",
+      toasts: [],
+      subscriptionInputs: [],
+      subscriptionCalls: [],
+      subscriptionEvent: activeEvent,
+      settingsState: g.__paseoClientTestHarness.settingsState,
+    };
+    const OwnedPill = createSwarmPillItem({
+      contract: swarmWatch,
+      panelId: "swarm-board",
+      ComposerPillComponent: (props: Record<string, unknown>) =>
+        React.createElement("ComposerPill", props),
+      useAgentHook: () => agentValue,
+    });
+    const tree = createRenderer().render(
+      React.createElement(OwnedPill, {
+        ...surfaceProps,
+        workspaceId: "ws-o",
+        agentId: "agent-owned",
+        openPopover: () => {},
+      }),
+    );
+    assert.equal(findAll(tree, (n) => n.type === "ComposerPill").length, 1);
+    assert.ok(g.__paseoClientTestHarness.subscriptionCalls!.length > 0);
+  }
 });

@@ -114,12 +114,14 @@ test("readSwarmBoardState parses complete swarm files, strips request_id, clips 
           applied_model: "model-x",
           desired_state: "running",
           workspace_mode: "share",
+          workspace: "  /worktrees/worker-a  ",
           phase: "working",
           last_read_seq: 10,
           killed: false,
         },
         workerB: {
           conversation_id: "conv-b",
+          workspace: "   ",
           phase: "weird-phase",
           killed: false,
           desired_model: "model-y",
@@ -189,10 +191,12 @@ test("readSwarmBoardState parses complete swarm files, strips request_id, clips 
   assert.equal(snapshot.members.length, 3);
   assert.equal(snapshot.members[0]?.phase, "working");
   assert.equal(snapshot.members[0]?.model, "model-x");
+  assert.equal(snapshot.members[0]?.workspace, "/worktrees/worker-a");
   assert.equal(snapshot.members[0]?.task, "Implement backend");
   assert.equal(snapshot.members[0]?.lastReadSeq, 10);
   assert.equal(snapshot.members[1]?.phase, "unknown");
   assert.equal(snapshot.members[1]?.model, "model-y");
+  assert.equal("workspace" in (snapshot.members[1] as Record<string, unknown>), false);
   assert.equal(snapshot.members[2]?.phase, "killed");
   assert.equal(snapshot.members[2]?.killed, true);
 
@@ -789,4 +793,174 @@ test("readSwarmBoardState settles invoke_subagent status via child reply and tra
   assert.equal(byId.get("sub-missing"), "idle");
   assert.equal(byId.get("sub-reopened"), "running");
   assert.equal(snapshot.updatedAt, newerTime.toISOString());
+});
+
+test("createSwarmWatchHandler backs off foreign providers and recovers if provider becomes owned", async () => {
+  const registry = new SessionRegistry();
+  const appDataDir = path.join(TMP_ROOT, "foreign-backoff-app");
+  await writeFileEnsured(
+    swarmPath(appDataDir, "nat-recover", "members.json"),
+    JSON.stringify({
+      title: "Recovered Swarm",
+      members: { a: { conversation_id: "wa", phase: "working", killed: false } },
+    }),
+  );
+  registry.register("sess-recover", {
+    nativeSessionId: "nat-recover",
+    appDataDir,
+    cwd: TMP_ROOT,
+    providerId: "better-paseo-antigravity",
+  });
+
+  let refreshCount = 0;
+  let currentAgent: unknown = { provider: "pi" };
+  const controller = new AbortController();
+  const events: SwarmWatchEvent[] = [];
+  const handler = createSwarmWatchHandler({
+    registry,
+    isEnabled: () => true,
+    pollIntervalMs: 15,
+    foreignPollIntervalMs: 150,
+    targetRefreshIntervalMs: 30,
+  });
+  const done = handler(
+    { agentId: "a-backoff" },
+    fakeContext(
+      async () => {
+        refreshCount += 1;
+        return currentAgent;
+      },
+      events,
+      controller.signal,
+    ),
+  );
+
+  await waitFor(() => events.length >= 1);
+  assert.deepEqual(events, [{ status: "inactive" }]);
+  await sleep(90);
+  assert.equal(refreshCount, 1);
+
+  currentAgent = {
+    provider: "better-paseo-antigravity",
+    runtimeInfo: { sessionId: "sess-recover" },
+  };
+  await waitFor(() => events.some((e) => e.status === "active"));
+  controller.abort();
+  await done;
+  assert.ok(refreshCount >= 2);
+  const active = events.find((e) => e.status === "active");
+  assert.ok(active && active.status === "active");
+  assert.equal(active.snapshot.title, "Recovered Swarm");
+});
+
+test("createSwarmWatchHandler refreshes target periodically, survives transient errors, and clears on foreign/missing", async () => {
+  const registry = new SessionRegistry();
+  const appDataDir = path.join(TMP_ROOT, "refresh-app");
+  await writeFileEnsured(
+    swarmPath(appDataDir, "nat-v1", "members.json"),
+    JSON.stringify({
+      title: "Swarm V1",
+      members: { a: { conversation_id: "wa", phase: "working", killed: false } },
+    }),
+  );
+  await writeFileEnsured(
+    swarmPath(appDataDir, "nat-v2", "members.json"),
+    JSON.stringify({
+      title: "Swarm V2",
+      members: { b: { conversation_id: "wb", phase: "working", killed: false } },
+    }),
+  );
+  registry.register("sess-v1", {
+    nativeSessionId: "nat-v1",
+    appDataDir,
+    cwd: TMP_ROOT,
+    providerId: "better-paseo-antigravity",
+  });
+  registry.register("sess-v2", {
+    nativeSessionId: "nat-v2",
+    appDataDir,
+    cwd: TMP_ROOT,
+    providerId: "better-paseo-antigravity",
+  });
+
+  // 1) Reopened session switches snapshot, transient throw does not flicker inactive, then foreign clears to inactive.
+  {
+    let mode: "v1" | "err" | "v2" | "foreign" = "v1";
+    let errCalls = 0;
+    const controller = new AbortController();
+    const events: SwarmWatchEvent[] = [];
+    const handler = createSwarmWatchHandler({
+      registry,
+      isEnabled: () => true,
+      pollIntervalMs: 15,
+      foreignPollIntervalMs: 80,
+      targetRefreshIntervalMs: 35,
+    });
+    const done = handler(
+      { agentId: "a-refresh" },
+      fakeContext(
+        async () => {
+          if (mode === "v1") {
+            return { provider: "better-paseo-antigravity", runtimeInfo: { sessionId: "sess-v1" } };
+          }
+          if (mode === "err") {
+            errCalls += 1;
+            throw new Error("transient failure");
+          }
+          if (mode === "v2") {
+            return { provider: "better-paseo-antigravity", runtimeInfo: { sessionId: "sess-v2" } };
+          }
+          return { provider: "codex" };
+        },
+        events,
+        controller.signal,
+      ),
+    );
+
+    await waitFor(() => events.some((e) => e.status === "active" && e.snapshot.title === "Swarm V1"));
+
+    mode = "err";
+    await waitFor(() => errCalls >= 1);
+    await sleep(45);
+    assert.equal(events.some((e) => e.status === "inactive"), false);
+
+    mode = "v2";
+    await waitFor(() => events.some((e) => e.status === "active" && e.snapshot.title === "Swarm V2"));
+    assert.equal(events.some((e) => e.status === "inactive"), false);
+
+    mode = "foreign";
+    await waitFor(() => events.at(-1)?.status === "inactive");
+    controller.abort();
+    await done;
+  }
+
+  // 2) Missing/non-string provider transitions active target back to inactive.
+  {
+    let mode: "v1" | "missing" = "v1";
+    const controller = new AbortController();
+    const events: SwarmWatchEvent[] = [];
+    const handler = createSwarmWatchHandler({
+      registry,
+      isEnabled: () => true,
+      pollIntervalMs: 15,
+      targetRefreshIntervalMs: 35,
+    });
+    const done = handler(
+      { agentId: "a-missing-later" },
+      fakeContext(
+        async () =>
+          mode === "v1"
+            ? { provider: "better-paseo-antigravity", runtimeInfo: { sessionId: "sess-v1" } }
+            : { provider: null },
+        events,
+        controller.signal,
+      ),
+    );
+
+    await waitFor(() => events.some((e) => e.status === "active" && e.snapshot.title === "Swarm V1"));
+    mode = "missing";
+    await waitFor(() => events.at(-1)?.status === "inactive");
+    controller.abort();
+    await done;
+  }
 });

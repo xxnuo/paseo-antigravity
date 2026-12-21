@@ -1,11 +1,15 @@
 import type { PluginSubscriptionContext } from "@getpaseo/plugin/server";
+import { isOwnedProviderId } from "../shared/provider-id";
 import type { SwarmWatchEvent } from "../shared/swarm";
-import { CUSTOM_PREFIX, DEFAULT_PROVIDER_ID } from "./provider-config";
 import type { SessionRegistry } from "./session-registry";
 import { isSafeSessionId, resolveAntigravityAppDataDir } from "./subagent-transcript";
 import { readSwarmBoardState } from "./swarm-state";
 
+export { isOwnedProviderId };
+
 const DEFAULT_POLL_INTERVAL_MS = 500;
+const DEFAULT_FOREIGN_POLL_INTERVAL_MS = 10_000;
+const DEFAULT_TARGET_REFRESH_INTERVAL_MS = 5_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -17,10 +21,6 @@ function stringEnv(env: NodeJS.ProcessEnv): Record<string, string> {
     if (typeof value === "string") out[key] = value;
   }
   return out;
-}
-
-export function isOwnedProviderId(providerId: string): boolean {
-  return providerId === DEFAULT_PROVIDER_ID || providerId.startsWith(CUSTOM_PREFIX);
 }
 
 function extractSessionIdFromPersistenceObject(value: unknown): string | undefined {
@@ -75,15 +75,25 @@ interface ResolvedSwarmTarget {
   appDataDir: string;
 }
 
+type TargetResolution =
+  | { kind: "target"; target: ResolvedSwarmTarget }
+  | { kind: "foreign" }
+  | { kind: "missing" }
+  | { kind: "error" };
+
 export interface SwarmWatchHandlerDeps {
   registry: SessionRegistry;
   isEnabled: () => boolean;
   pollIntervalMs?: number;
+  foreignPollIntervalMs?: number;
+  targetRefreshIntervalMs?: number;
   readState?: typeof readSwarmBoardState;
 }
 
 export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
   const pollIntervalMs = deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  const foreignPollIntervalMs = deps.foreignPollIntervalMs ?? DEFAULT_FOREIGN_POLL_INTERVAL_MS;
+  const targetRefreshIntervalMs = deps.targetRefreshIntervalMs ?? DEFAULT_TARGET_REFRESH_INTERVAL_MS;
   const readState = deps.readState ?? readSwarmBoardState;
 
   return async (
@@ -104,20 +114,19 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
       }
     };
 
-    const resolveTarget = async (): Promise<ResolvedSwarmTarget | null> => {
+    const resolveTarget = async (): Promise<TargetResolution> => {
       let refreshed: unknown;
       try {
         refreshed = await context.paseo.agents.ref(input.agentId).refresh();
       } catch {
-        return null;
+        return { kind: "error" };
       }
       const agent =
         isRecord(refreshed) && isRecord(refreshed.agent) ? refreshed.agent : refreshed;
-      if (!isRecord(agent)) return null;
+      if (!isRecord(agent)) return { kind: "missing" };
       const providerId = agent.provider;
-      if (typeof providerId !== "string" || !isOwnedProviderId(providerId)) {
-        return null;
-      }
+      if (typeof providerId !== "string") return { kind: "missing" };
+      if (!isOwnedProviderId(providerId)) return { kind: "foreign" };
 
       const runtimeInfo = isRecord(agent.runtimeInfo) ? agent.runtimeInfo : undefined;
       const runtimeSessionId =
@@ -125,12 +134,15 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
       if (runtimeSessionId) {
         const entry = deps.registry.get(runtimeSessionId);
         if (entry && isSafeSessionId(entry.nativeSessionId)) {
-          return { nativeSessionId: entry.nativeSessionId, appDataDir: entry.appDataDir };
+          return {
+            kind: "target",
+            target: { nativeSessionId: entry.nativeSessionId, appDataDir: entry.appDataDir },
+          };
         }
       }
 
       const nativeSessionId = decodeNativeSessionId(agent);
-      if (!nativeSessionId || !isSafeSessionId(nativeSessionId)) return null;
+      if (!nativeSessionId || !isSafeSessionId(nativeSessionId)) return { kind: "missing" };
 
       const appDataDir =
         deps.registry.getDefaultAppDataDir(providerId) ??
@@ -139,28 +151,42 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
           args: ["acp"],
           env: stringEnv(process.env),
         });
-      if (!appDataDir) return null;
-      return { nativeSessionId, appDataDir };
+      if (!appDataDir) return { kind: "missing" };
+      return { kind: "target", target: { nativeSessionId, appDataDir } };
     };
 
     let target: ResolvedSwarmTarget | null = null;
+    let lastResolvedAt = 0;
     while (!context.signal.aborted) {
       if (!deps.isEnabled()) {
         target = null;
+        lastResolvedAt = 0;
         await pushIfChanged({ status: "disabled" });
         await waitForNextPoll(pollIntervalMs, context.signal);
         continue;
       }
 
-      if (!target) {
-        target = await resolveTarget();
-      }
-      if (context.signal.aborted) return undefined;
-
-      if (!target) {
-        await pushIfChanged({ status: "inactive" });
-        await waitForNextPoll(pollIntervalMs, context.signal);
-        continue;
+      if (!target || Date.now() - lastResolvedAt >= targetRefreshIntervalMs) {
+        const resolved = await resolveTarget();
+        if (context.signal.aborted) return undefined;
+        lastResolvedAt = Date.now();
+        if (resolved.kind === "target") {
+          target = resolved.target;
+        } else if (resolved.kind === "foreign") {
+          target = null;
+          await pushIfChanged({ status: "inactive" });
+          await waitForNextPoll(foreignPollIntervalMs, context.signal);
+          continue;
+        } else if (resolved.kind === "missing") {
+          target = null;
+          await pushIfChanged({ status: "inactive" });
+          await waitForNextPoll(pollIntervalMs, context.signal);
+          continue;
+        } else if (!target) {
+          await pushIfChanged({ status: "inactive" });
+          await waitForNextPoll(pollIntervalMs, context.signal);
+          continue;
+        }
       }
 
       let snapshot = null;

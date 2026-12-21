@@ -6,9 +6,10 @@ import {
 } from "@getpaseo/plugin/client";
 import type { PluginSubscriptionContract } from "@getpaseo/plugin";
 import * as PluginUi from "@getpaseo/plugin/client/ui";
-import { type ComponentType, useMemo, useRef, useState } from "react";
+import { type ComponentType, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { ZodType, input as ZodInput } from "zod";
+import { isOwnedProviderId } from "../shared/provider-id";
 import { messages } from "./messages";
 
 type PluginTheme = PluginHostProps["theme"];
@@ -51,6 +52,15 @@ export interface WorkspaceLayoutHandle {
 
 export type UseWorkspaceLayoutHook = (workspaceId: string) => WorkspaceLayoutHandle | null | undefined;
 
+export interface AgentProviderSnapshotLike {
+  readonly provider?: string | null;
+}
+
+export type UseAgentHook = (
+  ref: string,
+  selector?: (agent: AgentProviderSnapshotLike) => string | null,
+) => string | AgentProviderSnapshotLike | null | undefined;
+
 export interface SwarmPillPopoverProps extends PluginHostProps {
   workspaceId: string;
   agentId: string;
@@ -85,6 +95,7 @@ export interface SwarmPillItemOptions<
   panelId: string;
   ComposerPillComponent?: ComponentType<ComposerPillPropsLike>;
   useWorkspaceLayoutHook?: UseWorkspaceLayoutHook;
+  useAgentHook?: UseAgentHook;
   mapInput?: (context: SwarmPanelInputContext) => WireInput<ZodInput<InputSchema>>;
   onOpenBoard?: (context: { workspaceId: string; agentId: string; panelId: string }) => void;
 }
@@ -92,6 +103,20 @@ export interface SwarmPillItemOptions<
 function readOptionalExport<T>(namespace: object, name: string): T | undefined {
   const value = (namespace as Readonly<Record<string, unknown>>)[name];
   return typeof value === "function" ? (value as T) : undefined;
+}
+
+function selectAgentProvider(agent: AgentProviderSnapshotLike): string | null {
+  return typeof agent.provider === "string" ? agent.provider : null;
+}
+
+function extractAgentProvider(
+  value: string | AgentProviderSnapshotLike | null | undefined,
+): string | null {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object" && typeof value.provider === "string") {
+    return value.provider;
+  }
+  return null;
 }
 
 function memberPhaseColor(theme: PluginTheme, phase: SwarmMember["phase"]): string {
@@ -426,6 +451,8 @@ export function createSwarmPillItem<
   const useWorkspaceLayoutHook =
     options.useWorkspaceLayoutHook ??
     readOptionalExport<UseWorkspaceLayoutHook>(PluginClient, "useWorkspaceLayout");
+  const useAgentHook =
+    options.useAgentHook ?? readOptionalExport<UseAgentHook>(PluginClient, "useAgent");
 
   const defaultMapInput = (context: SwarmPanelInputContext) =>
     ({
@@ -439,6 +466,10 @@ export function createSwarmPillItem<
     const key = `${props.workspaceId}:${props.agentId}`;
     const [state, setState] = useState<{ key: string; event: SwarmWatchEvent } | null>(null);
     const latestEventRef = useRef<{ key: string; event: SwarmWatchEvent } | null>(null);
+    const popoverListenersRef = useRef<Set<() => void> | null>(null);
+    if (!popoverListenersRef.current) {
+      popoverListenersRef.current = new Set();
+    }
     const layoutRef = useRef(workspaceLayout);
     layoutRef.current = workspaceLayout;
 
@@ -451,6 +482,9 @@ export function createSwarmPillItem<
       const next = { key, event: nextEvent as SwarmWatchEvent };
       latestEventRef.current = next;
       setState(next);
+      for (const listener of popoverListenersRef.current!) {
+        listener();
+      }
     });
 
     const event = state && state.key === key ? state.event : null;
@@ -498,28 +532,31 @@ export function createSwarmPillItem<
       () =>
         function SwarmPillPopover(popoverProps: SwarmPillPopoverProps) {
           const popoverKey = `${popoverProps.workspaceId}:${popoverProps.agentId}`;
+          const readLatest = () => {
+            const current = latestEventRef.current;
+            return current && current.key === popoverKey ? current : null;
+          };
           const [popoverState, setPopoverState] = useState<{
             key: string;
             event: SwarmWatchEvent;
-          } | null>(() => {
-            const seed = latestEventRef.current;
-            return seed && seed.key === popoverKey ? seed : null;
-          });
-          const popoverInput = useMemo(
-            () => mapInput({ workspaceId: popoverProps.workspaceId, agentId: popoverProps.agentId }),
-            [popoverProps.workspaceId, popoverProps.agentId],
-          );
-          useSubscription(options.contract, popoverInput, (nextEvent) => {
-            const next = { key: popoverKey, event: nextEvent as SwarmWatchEvent };
-            latestEventRef.current = next;
-            setPopoverState(next);
-          });
+          } | null>(readLatest);
+
+          useEffect(() => {
+            const sync = () => {
+              setPopoverState(readLatest());
+            };
+            sync();
+            const listeners = popoverListenersRef.current!;
+            listeners.add(sync);
+            return () => {
+              listeners.delete(sync);
+            };
+          }, [popoverKey]);
+
           const currentEvent =
             popoverState && popoverState.key === popoverKey
               ? popoverState.event
-              : latestEventRef.current?.key === popoverKey
-                ? latestEventRef.current.event
-                : null;
+              : readLatest()?.event ?? null;
           const summary = summarizeSwarmActivity(currentEvent);
           if (!summary) return null;
           return (
@@ -569,8 +606,20 @@ export function createSwarmPillItem<
     );
   }
 
+  function SwarmPillItemWithAgent(props: SwarmPillItemComponentProps) {
+    const selected = useAgentHook!(props.agentId, selectAgentProvider);
+    const provider = extractAgentProvider(selected);
+    if (provider !== null && !isOwnedProviderId(provider)) {
+      return null;
+    }
+    return <SwarmPillItemSubscribed {...props} />;
+  }
+
   return function SwarmPillItem(props: SwarmPillItemComponentProps) {
     if (!props.agentId) return null;
+    if (useAgentHook) {
+      return <SwarmPillItemWithAgent {...props} />;
+    }
     return <SwarmPillItemSubscribed {...props} />;
   };
 }

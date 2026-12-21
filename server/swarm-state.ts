@@ -53,6 +53,7 @@ const rawSwarmMemberSchema = z.object({
   desired_model: z.string().optional(),
   applied_model: z.string().optional(),
   workspace_mode: z.string().optional(),
+  workspace: z.string().optional(),
   phase: z.string().optional(),
   wake_mode: z.string().optional(),
   killed: z.boolean().optional(),
@@ -241,6 +242,7 @@ export async function readSwarmMembersAndPlan(
       trimmedString(raw.desired_model);
     const desiredState = trimmedString(raw.desired_state);
     const workspaceMode = trimmedString(raw.workspace_mode);
+    const workspace = trimmedString(raw.workspace);
     const task = trimmedString(plan?.tasks[name]);
     members.push({
       name,
@@ -249,6 +251,7 @@ export async function readSwarmMembersAndPlan(
       ...(model ? { model } : {}),
       ...(desiredState ? { desiredState } : {}),
       ...(workspaceMode ? { workspaceMode } : {}),
+      ...(workspace ? { workspace } : {}),
       phase: normalizePhase(raw.phase, raw.desired_state, raw.wake_mode, killed),
       killed,
       ...(raw.last_read_seq !== undefined ? { lastReadSeq: raw.last_read_seq } : {}),

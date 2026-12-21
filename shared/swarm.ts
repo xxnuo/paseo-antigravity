@@ -11,6 +11,7 @@ export const SwarmMemberSchema = z.object({
   model: z.string().optional(),
   desiredState: z.string().optional(),
   workspaceMode: z.string().optional(),
+  workspace: z.string().optional(),
   phase: SwarmMemberPhaseSchema,
   killed: z.boolean(),
   lastReadSeq: z.number().int().nonnegative().optional(),

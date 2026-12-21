@@ -663,7 +663,7 @@ class AntigravityActivityObserver implements ActivityObserver {
           toolCallId: null,
           role: member.role,
           prompt: member.task,
-          cwd: this.context.cwd,
+          cwd: member.workspace ?? this.context.cwd,
           transcriptPath,
           reader: new JsonlFileReader(transcriptPath),
           pendingToolCalls: [],
@@ -684,6 +684,7 @@ class AntigravityActivityObserver implements ActivityObserver {
         child.swarmName = member.name;
         child.role = member.role;
         if (member.task !== undefined) child.prompt = member.task;
+        if (member.workspace !== undefined) child.cwd = member.workspace;
       }
 
       if (!options.emit) continue;

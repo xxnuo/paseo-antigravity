@@ -22,6 +22,7 @@ export interface SwarmMember {
   model?: string;
   desiredState?: string;
   workspaceMode?: string;
+  workspace?: string;
   phase: SwarmMemberPhase;
   killed: boolean;
   lastReadSeq?: number;

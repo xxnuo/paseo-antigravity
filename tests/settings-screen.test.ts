@@ -21,6 +21,8 @@ interface ClientHarness {
   // Defaults to ready and off: one extra switch after the other two sections.
   mcpSettingsState?: MockMcpState;
   localActivitySettingsState?: MockLocalActivityState;
+  subscriptionInputs?: unknown[];
+  subscriptionEvent?: unknown;
   toasts: Array<{ message: string; variant?: string }>;
   locale: string;
 }
@@ -35,6 +37,8 @@ const SWARM_PILL_PATH = "../client/swarm-pill.tsx";
 
 type ClientContributeFn = (client: {
   addSettingsScreen(contrib: { id: string; icon: unknown; title: unknown; Component: unknown }): () => void;
+  addAgentPanel(contrib: { id: string; icon: unknown; title: unknown; locations?: readonly string[]; Component: unknown }): () => void;
+  addComposerPillItem?: (contrib: { id: string; title: unknown; Component: unknown }) => () => void;
 }) => () => void | Promise<void>;
 type SettingsScreenComponent = (props: PluginSurfaceProps) => ReactElement | null;
 
@@ -153,7 +157,24 @@ registerHooks({
             }
             return harness.settingsState;
           }
-          export function useSubscription(_contract, _input, _onEvent) {
+          const deliveredSubscriptions = new WeakSet();
+          export function useSubscription(_contract, input, onEvent) {
+            const harness = globalThis.__paseoClientTestHarness;
+            const key = JSON.stringify(input);
+            if (!harness?.__seenSubKeys) harness && (harness.__seenSubKeys = new Set());
+            const seenKey = key;
+            if (harness?.subscriptionInputs && !harness.__seenSubKeys.has(seenKey)) {
+              harness.__seenSubKeys.add(seenKey);
+              harness.subscriptionInputs.push(input);
+            }
+            if (harness?.subscriptionEvent !== undefined && typeof onEvent === "function") {
+              if (!harness.__emittedSubKeys) harness.__emittedSubKeys = new Set();
+              if (!harness.__emittedSubKeys.has(seenKey)) {
+                harness.__emittedSubKeys.add(seenKey);
+                onEvent(harness.subscriptionEvent);
+              }
+              return { status: "connected" };
+            }
             return { status: "connecting" };
           }
         `,
@@ -360,26 +381,68 @@ const surfaceProps: PluginSurfaceProps = {
   layout: { compact: false, platform: "web" },
 };
 
-test("client entry registers stall-recovery settings screen and cleans up cleanly", async () => {
+test("client entry registers settings screen, swarm board panel, and optional composer pill item", async () => {
   const { default: contributeClient } = (await import(CLIENT_ENTRY_PATH)) as {
     default: ClientContributeFn;
   };
-  const registered: Array<{ id: string; icon: unknown; title: unknown; Component: unknown }> = [];
+  const settingsScreens: Array<{ id: string; icon: unknown; title: unknown; Component: unknown }> = [];
+  const agentPanels: Array<{ id: string; icon: unknown; title: unknown; locations?: readonly string[]; Component: unknown }> = [];
+  const pillItems: Array<{ id: string; title: unknown; Component: unknown }> = [];
   let removed = 0;
-  const cleanup = contributeClient({
+
+  // 0.17.3 host without addComposerPillItem
+  const cleanupLegacy = contributeClient({
     addSettingsScreen(contrib) {
-      registered.push(contrib);
+      settingsScreens.push(contrib);
+      return () => {
+        removed++;
+      };
+    },
+    addAgentPanel(contrib) {
+      agentPanels.push(contrib);
       return () => {
         removed++;
       };
     },
   });
-  assert.equal(registered.length, 1);
-  assert.equal(registered[0]!.id, "stall-recovery");
-  assert.equal(registered[0]!.icon, "SlidersHorizontal");
-  assert.equal(typeof registered[0]!.Component, "function");
-  await cleanup();
-  assert.equal(removed, 1);
+  assert.equal(settingsScreens.length, 1);
+  assert.equal(settingsScreens[0]!.id, "stall-recovery");
+  assert.equal(settingsScreens[0]!.icon, "SlidersHorizontal");
+  assert.equal(typeof settingsScreens[0]!.Component, "function");
+  assert.equal(agentPanels.length, 1);
+  assert.equal(agentPanels[0]!.id, "swarm-board");
+  assert.equal(agentPanels[0]!.icon, "Network");
+  assert.deepEqual(agentPanels[0]!.locations, ["workspace", "explorer"]);
+  assert.equal(typeof agentPanels[0]!.Component, "function");
+  await cleanupLegacy();
+  assert.equal(removed, 2);
+
+  // 0.22.0 host with addComposerPillItem
+  const cleanupCurrent = contributeClient({
+    addSettingsScreen(contrib) {
+      settingsScreens.push(contrib);
+      return () => {
+        removed++;
+      };
+    },
+    addAgentPanel(contrib) {
+      agentPanels.push(contrib);
+      return () => {
+        removed++;
+      };
+    },
+    addComposerPillItem(contrib) {
+      pillItems.push(contrib);
+      return () => {
+        removed++;
+      };
+    },
+  });
+  assert.equal(pillItems.length, 1);
+  assert.equal(pillItems[0]!.id, "swarm-status");
+  assert.equal(typeof pillItems[0]!.Component, "function");
+  await cleanupCurrent();
+  assert.equal(removed, 5);
 });
 
 test("settings screen renders loading, error, and invalid states including reset failure feedback", async () => {
@@ -1297,4 +1360,132 @@ test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill
     }),
   );
   assert.ok(textContent(subOnlyTree).includes("Agents · 1/1"));
+});
+
+test("SwarmBoardPanel and SwarmPillItem match 0.22.0 subscription, layout, ComposerPill, and popover contracts", async () => {
+  const { createSwarmBoardPanel } = (await import(SWARM_BOARD_PANEL_PATH)) as {
+    createSwarmBoardPanel: (options: { contract: unknown }) => (props: Record<string, unknown>) => ReactElement | null;
+  };
+  const { createSwarmPillItem } = (await import(SWARM_PILL_PATH)) as {
+    createSwarmPillItem: (options: {
+      contract: unknown;
+      panelId: string;
+      ComposerPillComponent?: unknown;
+      useWorkspaceLayoutHook?: (workspaceId: string) => { open(target: unknown, options?: unknown): void };
+    }) => (props: Record<string, unknown>) => ReactElement | null;
+  };
+  const { swarmWatch } = await import("../shared/swarm.ts");
+  const activeEvent = {
+    status: "active" as const,
+    snapshot: {
+      title: "SDK 0.22 Swarm",
+      members: [{ name: "integrator", conversationId: "c1", phase: "working" as const, killed: false }],
+      board: [{ seq: 1, agent: "integrator", text: "Wired", time: "2026-12-21T03:00:00Z" }],
+      totalBoardCount: 1,
+      boardTruncated: false,
+      subagents: [],
+      updatedAt: "2026-12-21T03:00:00Z",
+    },
+  };
+
+  // Empty agentId skips useSubscription and renders inactive/null.
+  g.__paseoClientTestHarness = {
+    locale: "en",
+    toasts: [],
+    subscriptionInputs: [],
+    subscriptionEvent: activeEvent,
+    settingsState: {
+      status: "ready",
+      revision: "r",
+      values: { enabled: false, stallTimeoutSeconds: 300, maxContinuations: 3 },
+      saving: false,
+      saveError: null,
+      save: async () => true,
+      reset: async () => true,
+      reload: async () => {},
+    },
+  };
+  const Panel = createSwarmBoardPanel({ contract: swarmWatch });
+  const emptyBoard = createRenderer().render(
+    React.createElement(Panel, { ...surfaceProps, workspaceId: "ws-1", params: { agentId: "" } }),
+  );
+  assert.ok(textContent(emptyBoard).includes("No active swarm"));
+  assert.equal(g.__paseoClientTestHarness.subscriptionInputs!.length, 0);
+
+  // Non-empty agentId passes exact { agentId } input (no workspaceId).
+  const activeBoard = createRenderer().render(
+    React.createElement(Panel, { ...surfaceProps, workspaceId: "ws-1", params: { agentId: "agent-42" } }),
+  );
+  assert.deepEqual(g.__paseoClientTestHarness.subscriptionInputs, [{ agentId: "agent-42" }]);
+  assert.ok(textContent(activeBoard).includes("SDK 0.22 Swarm"));
+
+  // ComposerPill + openPopover + useWorkspaceLayout(workspaceId) + open({ panelId, params: { agentId } }, { placement: { type: "beside" } }).
+  const layoutCalls: string[] = [];
+  const openCalls: Array<{ target: unknown; options: unknown }> = [];
+  let popoverClosed = 0;
+  let capturedPopover: ((props: Record<string, unknown>) => ReactElement | null) | undefined;
+  const PillItem = createSwarmPillItem({
+    contract: swarmWatch,
+    panelId: "swarm-board",
+    ComposerPillComponent: (props: Record<string, unknown>) =>
+      React.createElement("ComposerPill", props),
+    useWorkspaceLayoutHook: (workspaceId: string) => {
+      layoutCalls.push(workspaceId);
+      return {
+        open(target, options) {
+          openCalls.push({ target, options });
+        },
+      };
+    },
+  });
+
+  g.__paseoClientTestHarness.subscriptionInputs = [];
+  const emptyPill = createRenderer().render(
+    React.createElement(PillItem, { ...surfaceProps, workspaceId: "ws-1", agentId: "" }),
+  );
+  assert.equal(emptyPill.length, 0);
+  assert.equal(g.__paseoClientTestHarness.subscriptionInputs!.length, 0);
+
+  const pillTree = createRenderer().render(
+    React.createElement(PillItem, {
+      ...surfaceProps,
+      workspaceId: "ws-9",
+      agentId: "agent-99",
+      openPopover: (Content: (props: Record<string, unknown>) => ReactElement | null) => {
+        capturedPopover = Content;
+      },
+    }),
+  );
+  assert.ok(layoutCalls.length > 0 && layoutCalls.every((id) => id === "ws-9"));
+  assert.deepEqual(g.__paseoClientTestHarness.subscriptionInputs, [{ agentId: "agent-99" }]);
+  const pillNode = findAll(pillTree, (n) => n.type === "ComposerPill")[0]!;
+  assert.equal(pillNode.props.icon, "Network");
+  assert.equal(pillNode.props.label, "Swarm · 1/1");
+  assert.equal(pillNode.props.title, "SDK 0.22 Swarm");
+  assert.equal("children" in pillNode.props, false);
+  assert.equal("tone" in pillNode.props, false);
+  (pillNode.props.onPress as () => void)();
+  assert.equal(typeof capturedPopover, "function");
+
+  const popoverTree = createRenderer().render(
+    React.createElement(capturedPopover!, {
+      ...surfaceProps,
+      workspaceId: "ws-9",
+      agentId: "agent-99",
+      close: () => {
+        popoverClosed++;
+      },
+      openScreen: () => {},
+    }),
+  );
+  assert.ok(textContent(popoverTree).includes("Wired"));
+  const openBoardBtn = findAll(popoverTree, (n) => n.type === "Pressable")[0]!;
+  (openBoardBtn.props.onPress as () => void)();
+  assert.deepEqual(openCalls, [
+    {
+      target: { panelId: "swarm-board", params: { agentId: "agent-99" } },
+      options: { placement: { type: "beside" } },
+    },
+  ]);
+  assert.equal(popoverClosed, 1);
 });

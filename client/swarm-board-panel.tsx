@@ -809,20 +809,20 @@ export function createSwarmBoardPanel<
 ): ComponentType<SwarmPanelComponentProps> {
   const defaultMapInput = (context: SwarmPanelInputContext) =>
     ({
-      workspaceId: context.workspaceId,
-      ...(context.agentId ? { agentId: context.agentId } : {}),
+      agentId: context.agentId ?? "",
     }) as WireInput<ZodInput<InputSchema>>;
 
   const mapInput = options.mapInput ?? defaultMapInput;
 
-  return function SwarmBoardPanel(props: SwarmPanelComponentProps) {
-    const agentId = props.agentId ?? props.params?.agentId;
-    const key = `${props.workspaceId}:${agentId ?? ""}`;
+  function SwarmBoardPanelSubscribed(
+    props: Omit<SwarmPanelComponentProps, "agentId" | "params"> & { agentId: string },
+  ) {
+    const key = `${props.workspaceId}:${props.agentId}`;
     const [state, setState] = useState<{ key: string; event: SwarmWatchEvent } | null>(null);
 
     const input = useMemo(
-      () => mapInput({ workspaceId: props.workspaceId, agentId }),
-      [props.workspaceId, agentId],
+      () => mapInput({ workspaceId: props.workspaceId, agentId: props.agentId }),
+      [props.workspaceId, props.agentId],
     );
 
     const subscription = useSubscription(options.contract, input, (nextEvent) => {
@@ -840,6 +840,29 @@ export function createSwarmBoardPanel<
         event={event}
         errorMessage={errorMessage}
         loading={loading}
+      />
+    );
+  }
+
+  return function SwarmBoardPanel(props: SwarmPanelComponentProps) {
+    const agentId = props.agentId ?? props.params?.agentId;
+    if (!agentId) {
+      return (
+        <SwarmBoardView
+          theme={props.theme}
+          layout={props.layout}
+          event={{ status: "inactive" }}
+        />
+      );
+    }
+
+    return (
+      <SwarmBoardPanelSubscribed
+        theme={props.theme}
+        host={props.host}
+        layout={props.layout}
+        workspaceId={props.workspaceId}
+        agentId={agentId}
       />
     );
   };

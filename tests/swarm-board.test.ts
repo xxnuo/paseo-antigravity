@@ -651,3 +651,142 @@ test("createSwarmWatchHandler unwraps PaseoAgentRefetchResult { agent, project }
     }
   }
 });
+
+test("readSwarmBoardState maps uppercase agy phase, desired_state, and wake_mode values", async () => {
+  const appDataDir = path.join(TMP_ROOT, "phase-map-app");
+  const sessionId = "phase-map";
+  await writeFileEnsured(
+    swarmPath(appDataDir, sessionId, "members.json"),
+    JSON.stringify({
+      title: "Phase Map",
+      members: {
+        m_working: { conversation_id: "c1", phase: "RUNNING", wake_mode: "working", killed: false },
+        m_mentions: { conversation_id: "c2", phase: "RUNNING", wake_mode: "mentions", killed: false },
+        m_anything: { conversation_id: "c3", phase: "RUNNING", wake_mode: "anything", killed: false },
+        m_killed: { conversation_id: "c4", phase: "KILLED", killed: true },
+        m_starting: { conversation_id: "c5", phase: "STARTING", killed: false },
+        m_des_stopped: { conversation_id: "c6", desired_state: "STOPPED", killed: false },
+        m_des_wait: { conversation_id: "c7", desired_state: "RUNNING", wake_mode: "mentions", killed: false },
+        m_des_killed: { conversation_id: "c8", desired_state: "KILLED", killed: false },
+        m_unknown: { conversation_id: "c9", phase: "WEIRD", desired_state: "OTHER", killed: false },
+      },
+    }),
+  );
+
+  const snapshot = await readSwarmBoardState(appDataDir, sessionId);
+  assert.ok(snapshot);
+  const byName = new Map(snapshot.members.map((m) => [m.name, m.phase]));
+  assert.equal(byName.get("m_working"), "working");
+  assert.equal(byName.get("m_mentions"), "waiting");
+  assert.equal(byName.get("m_anything"), "waiting");
+  assert.equal(byName.get("m_killed"), "killed");
+  assert.equal(byName.get("m_starting"), "working");
+  assert.equal(byName.get("m_des_stopped"), "stopped");
+  assert.equal(byName.get("m_des_wait"), "waiting");
+  assert.equal(byName.get("m_des_killed"), "killed");
+  assert.equal(byName.get("m_unknown"), "unknown");
+});
+
+test("readSwarmBoardState settles invoke_subagent status via child reply and transcript settlement", async () => {
+  const { utimes } = await import("node:fs/promises");
+  const appDataDir = path.join(TMP_ROOT, "sub-settle-app");
+  const sessionId = "sub-settle";
+
+  const settledChildPath = transcriptPath(appDataDir, "sub-settled");
+  await writeFileEnsured(
+    settledChildPath,
+    [
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [{ name: "send_message", args: { Recipient: `"${sessionId}"` } }],
+      }),
+      JSON.stringify({ step_index: 2, type: "GENERIC", status: "DONE", content: "sent" }),
+      JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", content: "DONE" }),
+    ].join("\n") + "\n",
+  );
+  const olderTime = new Date("2026-12-21T06:00:00.000Z");
+  const newerTime = new Date("2026-12-21T07:00:00.000Z");
+  await utimes(settledChildPath, newerTime, newerTime);
+
+  const busyChildPath = transcriptPath(appDataDir, "sub-busy");
+  await writeFileEnsured(
+    busyChildPath,
+    [
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [
+          { name: "send_message", args: { Recipient: `"${sessionId}"` } },
+          { name: "run_command", args: { CommandLine: '"sleep 5"' } },
+        ],
+      }),
+      JSON.stringify({ step_index: 2, type: "GENERIC", status: "DONE", content: "sent" }),
+    ].join("\n") + "\n",
+  );
+  await utimes(busyChildPath, olderTime, olderTime);
+
+  await writeFileEnsured(
+    transcriptPath(appDataDir, "sub-reopened"),
+    JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: "DONE" }) + "\n",
+  );
+
+  const parentPath = transcriptPath(appDataDir, sessionId);
+  await writeFileEnsured(
+    parentPath,
+    [
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [
+          { name: "invoke_subagent", args: { Role: '"Settled"' } },
+          { name: "invoke_subagent", args: { Role: '"Busy"' } },
+          { name: "invoke_subagent", args: { Role: '"Missing"' } },
+          { name: "invoke_subagent", args: { Role: '"Reopened"' } },
+        ],
+      }),
+      JSON.stringify({ step_index: 2, type: "GENERIC", status: "DONE", content: 'Created the following subagent:\n{"conversationId":"sub-settled"}' }),
+      JSON.stringify({ step_index: 3, type: "GENERIC", status: "DONE", content: 'Created the following subagent:\n{"conversationId":"sub-busy"}' }),
+      JSON.stringify({ step_index: 4, type: "GENERIC", status: "DONE", content: 'Created the following subagent:\n{"conversationId":"sub-missing"}' }),
+      JSON.stringify({ step_index: 5, type: "GENERIC", status: "DONE", content: 'Created the following subagent:\n{"conversationId":"sub-reopened"}' }),
+      JSON.stringify({
+        step_index: 6,
+        type: "SYSTEM_MESSAGE",
+        content: "<SYSTEM_MESSAGE>\n[Message] sender=sub-settled content=done\n</SYSTEM_MESSAGE>",
+      }),
+      JSON.stringify({
+        step_index: 7,
+        type: "SYSTEM_MESSAGE",
+        content: "<SYSTEM_MESSAGE>\n[Message] sender=sub-busy content=progress\n</SYSTEM_MESSAGE>",
+      }),
+      JSON.stringify({
+        step_index: 8,
+        type: "SYSTEM_MESSAGE",
+        content: "<SYSTEM_MESSAGE>\n[Message] sender=sub-missing content=done\n</SYSTEM_MESSAGE>",
+      }),
+      JSON.stringify({
+        step_index: 9,
+        type: "SYSTEM_MESSAGE",
+        content: "<SYSTEM_MESSAGE>\n[Message] sender=sub-reopened content=first\n</SYSTEM_MESSAGE>",
+      }),
+      JSON.stringify({
+        step_index: 10,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "send_message", args: { Recipient: '"sub-reopened"', Message: '"More"' } }],
+      }),
+      JSON.stringify({ step_index: 11, type: "GENERIC", status: "DONE", content: "sent" }),
+    ].join("\n") + "\n",
+  );
+  await utimes(parentPath, olderTime, olderTime);
+
+  const snapshot = await readSwarmBoardState(appDataDir, sessionId);
+  assert.ok(snapshot);
+  const byId = new Map(snapshot.subagents.map((s) => [s.conversationId, s.status]));
+  assert.equal(byId.get("sub-settled"), "idle");
+  assert.equal(byId.get("sub-busy"), "running");
+  assert.equal(byId.get("sub-missing"), "idle");
+  assert.equal(byId.get("sub-reopened"), "running");
+  assert.equal(snapshot.updatedAt, newerTime.toISOString());
+});

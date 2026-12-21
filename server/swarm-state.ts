@@ -54,6 +54,7 @@ const rawSwarmMemberSchema = z.object({
   applied_model: z.string().optional(),
   workspace_mode: z.string().optional(),
   phase: z.string().optional(),
+  wake_mode: z.string().optional(),
   killed: z.boolean().optional(),
   last_read_seq: z.number().int().nonnegative().optional(),
   model: z.string().optional(),
@@ -89,14 +90,44 @@ function swarmDir(appDataDir: string, nativeSessionId: string): string {
   return path.join(appDataDir, "brain", nativeSessionId, ".system_generated", "swarm");
 }
 
-function normalizePhase(rawPhase: string | undefined, killed: boolean): SwarmMemberPhase {
+function phaseFromWakeMode(rawWakeMode: string | undefined): SwarmMemberPhase {
+  const wakeMode = rawWakeMode?.trim().toLowerCase();
+  return wakeMode === "mentions" || wakeMode === "anything" ? "waiting" : "working";
+}
+
+function normalizePhase(
+  rawPhase: string | undefined,
+  rawDesiredState: string | undefined,
+  rawWakeMode: string | undefined,
+  killed: boolean,
+): SwarmMemberPhase {
   if (killed) return "killed";
-  switch (rawPhase) {
+  const phase = rawPhase?.trim().toLowerCase();
+  switch (phase) {
     case "working":
+      return "working";
     case "waiting":
+    case "parked":
+    case "idle":
+      return "waiting";
     case "stopped":
+    case "exited":
+    case "closed":
+      return "stopped";
     case "killed":
-      return rawPhase;
+      return "killed";
+    case "running":
+    case "starting":
+      return phaseFromWakeMode(rawWakeMode);
+  }
+  const desiredState = rawDesiredState?.trim().toLowerCase();
+  switch (desiredState) {
+    case "killed":
+      return "killed";
+    case "stopped":
+      return "stopped";
+    case "running":
+      return phaseFromWakeMode(rawWakeMode);
     default:
       return "unknown";
   }
@@ -218,7 +249,7 @@ export async function readSwarmMembersAndPlan(
       ...(model ? { model } : {}),
       ...(desiredState ? { desiredState } : {}),
       ...(workspaceMode ? { workspaceMode } : {}),
-      phase: normalizePhase(raw.phase, killed),
+      phase: normalizePhase(raw.phase, raw.desired_state, raw.wake_mode, killed),
       killed,
       ...(raw.last_read_seq !== undefined ? { lastReadSeq: raw.last_read_seq } : {}),
       ...(task ? { task } : {}),
@@ -284,6 +315,41 @@ interface PendingRootCall {
   args: JsonValue;
 }
 
+async function readChildTranscriptSettlement(
+  transcriptPath: string,
+): Promise<{ settled: boolean; mtimeMs: number | null }> {
+  let sawPlanner = false;
+  let lastPlannerHadToolCalls = false;
+  let lastPlannerStatus: string | undefined;
+  let pendingCalls = 0;
+
+  const mtimeMs = await visitJsonlLines(transcriptPath, (line) => {
+    const step = parseRawStep(line);
+    if (!step) return;
+    if (step.type === "PLANNER_RESPONSE") {
+      sawPlanner = true;
+      const calls = parseRawToolCalls(step);
+      lastPlannerHadToolCalls = calls.length > 0;
+      pendingCalls = calls.length;
+      lastPlannerStatus = typeof step.status === "string" ? step.status : undefined;
+      return;
+    }
+    if (step.type === "GENERIC" && pendingCalls > 0) {
+      pendingCalls -= 1;
+    }
+  });
+
+  if (mtimeMs === null) {
+    return { settled: true, mtimeMs: null };
+  }
+  const settled =
+    pendingCalls === 0 &&
+    ((sawPlanner && !lastPlannerHadToolCalls) ||
+      lastPlannerStatus === "ERROR" ||
+      lastPlannerStatus === "CANCELED");
+  return { settled, mtimeMs };
+}
+
 async function readTranscriptSubagents(
   appDataDir: string,
   nativeSessionId: string,
@@ -292,6 +358,7 @@ async function readTranscriptSubagents(
   const transcriptPath = defaultTranscriptPath(appDataDir, nativeSessionId);
   const byId = new Map<string, SwarmSubagentSummary>();
   const pending: PendingRootCall[] = [];
+  const receivedReply = new Set<string>();
 
   const mtimeMs = await visitJsonlLines(transcriptPath, (line) => {
     const step = parseRawStep(line);
@@ -306,11 +373,20 @@ async function readTranscriptSubagents(
     }
     if (step.type === "SYSTEM_MESSAGE" && typeof step.content === "string") {
       const sender = SENDER_RE.exec(step.content)?.[1];
-      if (sender !== "system") return;
-      const idleMatch = IDLE_NOTICE_RE.exec(extractSystemMessageBody(step.content));
-      if (!idleMatch) return;
-      const target = byId.get(idleMatch[1]!);
-      if (target && target.status !== "closed") target.status = "idle";
+      if (!sender) return;
+      if (sender === "system") {
+        const idleMatch = IDLE_NOTICE_RE.exec(extractSystemMessageBody(step.content));
+        if (!idleMatch) return;
+        const id = idleMatch[1]!;
+        const target = byId.get(id);
+        if (target && target.status !== "closed") target.status = "idle";
+        receivedReply.delete(id);
+        return;
+      }
+      const target = byId.get(sender);
+      if (target && target.status === "running") {
+        receivedReply.add(sender);
+      }
       return;
     }
     if (step.type !== "GENERIC") return;
@@ -324,6 +400,7 @@ async function readTranscriptSubagents(
       if (excludedIds.has(created.conversationId)) return;
       const parsed = parseInvokeSubagentInput(call.args);
       const prompt = parsed?.prompt ? clippedText(parsed.prompt, MAX_PROMPT_LENGTH) : undefined;
+      receivedReply.delete(created.conversationId);
       byId.set(created.conversationId, {
         conversationId: created.conversationId,
         ...(parsed?.role ? { role: parsed.role } : {}),
@@ -356,12 +433,26 @@ async function readTranscriptSubagents(
     if (call.name === "send_message" && status === "completed") {
       const recipient = parseSendMessageInput(call.args)?.recipient;
       if (!recipient) return;
+      receivedReply.delete(recipient);
       const target = byId.get(recipient);
       if (target && target.status === "idle") target.status = "running";
     }
   });
 
-  return { subagents: [...byId.values()], mtimeMs };
+  let maxMtimeMs = mtimeMs;
+  for (const id of receivedReply) {
+    const target = byId.get(id);
+    if (!target || target.status !== "running") continue;
+    const childResult = await readChildTranscriptSettlement(
+      defaultTranscriptPath(appDataDir, id),
+    );
+    if (childResult.settled) target.status = "idle";
+    if (maxMtimeMs !== null && childResult.mtimeMs !== null) {
+      maxMtimeMs = Math.max(maxMtimeMs, childResult.mtimeMs);
+    }
+  }
+
+  return { subagents: [...byId.values()], mtimeMs: maxMtimeMs };
 }
 
 export async function readSwarmBoardState(

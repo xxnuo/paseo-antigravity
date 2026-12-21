@@ -1,3 +1,4 @@
+import type { BigIntStats } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
@@ -38,6 +39,96 @@ const MAX_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_JSONL_BYTES = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES = 256 * 1024;
 const MAX_LINE_BYTES = 8 * 1024 * 1024;
+const MAX_FILE_CACHE_ENTRIES = 64;
+const FILE_CACHE_RACY_MS = 50;
+
+interface CachedFileEntry<T> {
+  fingerprint: string;
+  value: T;
+}
+
+interface LoadedFileEntry<T> {
+  fingerprint: string;
+  mtimeMs: number;
+  value: T;
+}
+
+interface FileStatMeta {
+  fingerprint: string;
+  mtimeMs: number;
+}
+
+interface CachedBoardPosts {
+  board: SwarmBoardPost[];
+  totalBoardCount: number;
+  boardTruncated: boolean;
+  mtimeMs: number;
+}
+
+interface CachedRootSubagents {
+  entries: SwarmSubagentSummary[];
+  receivedReply: string[];
+  mtimeMs: number;
+}
+
+interface CachedChildSettlement {
+  settled: boolean;
+  mtimeMs: number;
+}
+
+const jsonFileCache = new Map<string, CachedFileEntry<{ data: unknown; mtimeMs: number }>>();
+const boardPostsCache = new Map<string, CachedFileEntry<CachedBoardPosts>>();
+const rootTranscriptSubagentsCache = new Map<string, CachedFileEntry<CachedRootSubagents>>();
+const childSettlementCache = new Map<string, CachedFileEntry<CachedChildSettlement>>();
+
+function fileFingerprint(info: BigIntStats): string {
+  return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+}
+
+function setBoundedCache<T>(
+  cache: Map<string, CachedFileEntry<T>>,
+  key: string,
+  entry: CachedFileEntry<T>,
+): void {
+  cache.delete(key);
+  cache.set(key, entry);
+  while (cache.size > MAX_FILE_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
+
+async function readWithStatCache<T>(
+  cache: Map<string, CachedFileEntry<T>>,
+  filePath: string,
+  loader: () => Promise<LoadedFileEntry<T> | null>,
+): Promise<T | null> {
+  const startedAt = Date.now();
+  const preInfo = await stat(filePath, { bigint: true }).catch(() => null);
+  if (!preInfo || !preInfo.isFile()) {
+    cache.delete(filePath);
+    return null;
+  }
+  const preFp = fileFingerprint(preInfo);
+  const cached = cache.get(filePath);
+  if (cached && cached.fingerprint === preFp) {
+    cache.delete(filePath);
+    cache.set(filePath, cached);
+    return cached.value;
+  }
+  const loaded = await loader();
+  if (!loaded) {
+    cache.delete(filePath);
+    return null;
+  }
+  if (startedAt - loaded.mtimeMs >= FILE_CACHE_RACY_MS) {
+    setBoundedCache(cache, filePath, { fingerprint: loaded.fingerprint, value: loaded.value });
+  } else {
+    cache.delete(filePath);
+  }
+  return loaded.value;
+}
 
 const swarmMetaSchema = z.object({
   version: z.number().optional(),
@@ -137,36 +228,44 @@ function normalizePhase(
 async function readJsonFile(
   filePath: string,
 ): Promise<{ data: unknown; mtimeMs: number } | null> {
-  let handle;
-  try {
-    handle = await open(filePath, "r");
-    const info = await handle.stat();
-    if (!info.isFile() || info.size > MAX_JSON_BYTES) return null;
-    const raw = await handle.readFile({ encoding: "utf8" });
-    return { data: JSON.parse(raw), mtimeMs: info.mtimeMs };
-  } catch {
-    return null;
-  } finally {
-    await handle?.close();
-  }
+  return readWithStatCache(jsonFileCache, filePath, async () => {
+    let handle;
+    try {
+      handle = await open(filePath, "r");
+      const info = await handle.stat({ bigint: true });
+      if (!info.isFile() || info.size > BigInt(MAX_JSON_BYTES)) return null;
+      const raw = await handle.readFile({ encoding: "utf8" });
+      const mtimeMs = Number(info.mtimeMs);
+      return {
+        fingerprint: fileFingerprint(info),
+        mtimeMs,
+        value: { data: JSON.parse(raw), mtimeMs },
+      };
+    } catch {
+      return null;
+    } finally {
+      await handle?.close();
+    }
+  });
 }
 
 async function visitJsonlLines(
   filePath: string,
   onLine: (line: string) => void,
-): Promise<number | null> {
+): Promise<FileStatMeta | null> {
   let handle;
   try {
     handle = await open(filePath, "r");
-    const info = await handle.stat();
+    const info = await handle.stat({ bigint: true });
     if (!info.isFile()) return null;
-    let offset = info.size > MAX_JSONL_BYTES ? info.size - MAX_JSONL_BYTES : 0;
+    const fileSize = Number(info.size);
+    let offset = fileSize > MAX_JSONL_BYTES ? fileSize - MAX_JSONL_BYTES : 0;
     const skippingPartialFirstLine = offset > 0;
     let skippedFirst = false;
     let pending: Buffer<ArrayBufferLike> = Buffer.alloc(0);
 
-    while (offset < info.size) {
-      const chunkSize = Math.min(READ_CHUNK_BYTES, info.size - offset);
+    while (offset < fileSize) {
+      const chunkSize = Math.min(READ_CHUNK_BYTES, fileSize - offset);
       const buffer = Buffer.allocUnsafe(chunkSize);
       const { bytesRead } = await handle.read(buffer, 0, chunkSize, offset);
       if (bytesRead <= 0) break;
@@ -197,7 +296,7 @@ async function visitJsonlLines(
       const tail = pending.toString("utf8").replace(/\r$/, "").trim();
       if (tail.length > 0 && (!skippingPartialFirstLine || skippedFirst)) onLine(tail);
     }
-    return info.mtimeMs;
+    return { fingerprint: fileFingerprint(info), mtimeMs: Number(info.mtimeMs) };
   } catch {
     return null;
   } finally {
@@ -279,38 +378,55 @@ async function readBoardPosts(
   boardTruncated: boolean;
   mtimeMs: number | null;
 }> {
-  const board: SwarmBoardPost[] = [];
-  let totalBoardCount = 0;
+  const cached = await readWithStatCache(boardPostsCache, boardPath, async () => {
+    const board: SwarmBoardPost[] = [];
+    let totalBoardCount = 0;
 
-  const mtimeMs = await visitJsonlLines(boardPath, (line) => {
-    let parsedJson: unknown;
-    try {
-      parsedJson = JSON.parse(line);
-    } catch {
-      return;
-    }
-    const parsed = rawBoardPostSchema.safeParse(parsedJson);
-    if (!parsed.success) return;
-    totalBoardCount += 1;
-    const kind = trimmedString(parsed.data.kind);
-    board.push({
-      seq: parsed.data.seq,
-      agent: parsed.data.agent,
-      text: clippedText(parsed.data.text, MAX_POST_TEXT_LENGTH),
-      time: parsed.data.time,
-      ...(kind ? { kind } : {}),
+    const meta = await visitJsonlLines(boardPath, (line) => {
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(line);
+      } catch {
+        return;
+      }
+      const parsed = rawBoardPostSchema.safeParse(parsedJson);
+      if (!parsed.success) return;
+      totalBoardCount += 1;
+      const kind = trimmedString(parsed.data.kind);
+      board.push({
+        seq: parsed.data.seq,
+        agent: parsed.data.agent,
+        text: clippedText(parsed.data.text, MAX_POST_TEXT_LENGTH),
+        time: parsed.data.time,
+        ...(kind ? { kind } : {}),
+      });
+      if (board.length > MAX_BOARD_POSTS) {
+        board.shift();
+      }
     });
-    if (board.length > MAX_BOARD_POSTS) {
-      board.shift();
-    }
+
+    if (!meta) return null;
+    return {
+      fingerprint: meta.fingerprint,
+      mtimeMs: meta.mtimeMs,
+      value: {
+        board,
+        totalBoardCount,
+        boardTruncated: totalBoardCount > MAX_BOARD_POSTS,
+        mtimeMs: meta.mtimeMs,
+      },
+    };
   });
 
-  return {
-    board,
-    totalBoardCount,
-    boardTruncated: totalBoardCount > MAX_BOARD_POSTS,
-    mtimeMs,
-  };
+  if (!cached) {
+    return {
+      board: [],
+      totalBoardCount: 0,
+      boardTruncated: false,
+      mtimeMs: null,
+    };
+  }
+  return { ...cached, board: [...cached.board] };
 }
 
 interface PendingRootCall {
@@ -321,36 +437,145 @@ interface PendingRootCall {
 async function readChildTranscriptSettlement(
   transcriptPath: string,
 ): Promise<{ settled: boolean; mtimeMs: number | null }> {
-  let sawPlanner = false;
-  let lastPlannerHadToolCalls = false;
-  let lastPlannerStatus: string | undefined;
-  let pendingCalls = 0;
+  const cached = await readWithStatCache(childSettlementCache, transcriptPath, async () => {
+    let sawPlanner = false;
+    let lastPlannerHadToolCalls = false;
+    let lastPlannerStatus: string | undefined;
+    let pendingCalls = 0;
 
-  const mtimeMs = await visitJsonlLines(transcriptPath, (line) => {
-    const step = parseRawStep(line);
-    if (!step) return;
-    if (step.type === "PLANNER_RESPONSE") {
-      sawPlanner = true;
-      const calls = parseRawToolCalls(step);
-      lastPlannerHadToolCalls = calls.length > 0;
-      pendingCalls = calls.length;
-      lastPlannerStatus = typeof step.status === "string" ? step.status : undefined;
-      return;
-    }
-    if (step.type === "GENERIC" && pendingCalls > 0) {
-      pendingCalls -= 1;
-    }
+    const meta = await visitJsonlLines(transcriptPath, (line) => {
+      const step = parseRawStep(line);
+      if (!step) return;
+      if (step.type === "PLANNER_RESPONSE") {
+        sawPlanner = true;
+        const calls = parseRawToolCalls(step);
+        lastPlannerHadToolCalls = calls.length > 0;
+        pendingCalls = calls.length;
+        lastPlannerStatus = typeof step.status === "string" ? step.status : undefined;
+        return;
+      }
+      if (step.type === "GENERIC" && pendingCalls > 0) {
+        pendingCalls -= 1;
+      }
+    });
+
+    if (!meta) return null;
+    const settled =
+      pendingCalls === 0 &&
+      ((sawPlanner && !lastPlannerHadToolCalls) ||
+        lastPlannerStatus === "ERROR" ||
+        lastPlannerStatus === "CANCELED");
+    return {
+      fingerprint: meta.fingerprint,
+      mtimeMs: meta.mtimeMs,
+      value: { settled, mtimeMs: meta.mtimeMs },
+    };
   });
 
-  if (mtimeMs === null) {
+  if (!cached) {
     return { settled: true, mtimeMs: null };
   }
-  const settled =
-    pendingCalls === 0 &&
-    ((sawPlanner && !lastPlannerHadToolCalls) ||
-      lastPlannerStatus === "ERROR" ||
-      lastPlannerStatus === "CANCELED");
-  return { settled, mtimeMs };
+  return { ...cached };
+}
+
+async function scanRootTranscriptSubagents(
+  transcriptPath: string,
+  nativeSessionId: string,
+): Promise<CachedRootSubagents | null> {
+  return readWithStatCache(rootTranscriptSubagentsCache, transcriptPath, async () => {
+    const byId = new Map<string, SwarmSubagentSummary>();
+    const pending: PendingRootCall[] = [];
+    const receivedReply = new Set<string>();
+
+    const meta = await visitJsonlLines(transcriptPath, (line) => {
+      const step = parseRawStep(line);
+      if (!step) return;
+      if (step.type === "PLANNER_RESPONSE") {
+        pending.length = 0;
+        for (const call of parseRawToolCalls(step)) {
+          const name = typeof call.name === "string" ? call.name : "tool";
+          pending.push({ name, args: decodeTranscriptArgs(call.args) });
+        }
+        return;
+      }
+      if (step.type === "SYSTEM_MESSAGE" && typeof step.content === "string") {
+        const sender = SENDER_RE.exec(step.content)?.[1];
+        if (!sender) return;
+        if (sender === "system") {
+          const idleMatch = IDLE_NOTICE_RE.exec(extractSystemMessageBody(step.content));
+          if (!idleMatch) return;
+          const id = idleMatch[1]!;
+          const target = byId.get(id);
+          if (target && target.status !== "closed") target.status = "idle";
+          receivedReply.delete(id);
+          return;
+        }
+        const target = byId.get(sender);
+        if (target && target.status === "running") {
+          receivedReply.add(sender);
+        }
+        return;
+      }
+      if (step.type !== "GENERIC") return;
+      const call = pending.shift();
+      if (!call) return;
+      const rawContent = typeof step.content === "string" ? stripTimestampHeaders(step.content) : "";
+      const status = genericToolStatus(typeof step.status === "string" ? step.status : undefined);
+      if (call.name === "invoke_subagent" && rawContent.includes(SUBAGENT_CREATED_MARKER)) {
+        const created = parseCreatedSubagent(rawContent);
+        if (!created || created.conversationId === nativeSessionId) return;
+        const parsed = parseInvokeSubagentInput(call.args);
+        const prompt = parsed?.prompt ? clippedText(parsed.prompt, MAX_PROMPT_LENGTH) : undefined;
+        receivedReply.delete(created.conversationId);
+        byId.set(created.conversationId, {
+          conversationId: created.conversationId,
+          ...(parsed?.role ? { role: parsed.role } : {}),
+          ...(parsed?.typeName ? { typeName: parsed.typeName } : {}),
+          status: "running",
+          ...(prompt ? { prompt } : {}),
+        });
+        return;
+      }
+      if (call.name === "manage_subagents" && status === "completed") {
+        const managed = parseManageSubagentsInput(call.args);
+        if (managed?.action === "kill" && managed.conversationIds) {
+          for (const id of managed.conversationIds) {
+            const target = byId.get(id);
+            if (target) target.status = "closed";
+          }
+        } else if (managed?.action === "kill_all") {
+          for (const target of byId.values()) target.status = "closed";
+        } else if (managed?.action === "list") {
+          const list = parseManagedSubagentsList(rawContent);
+          for (const entry of list ?? []) {
+            const target = byId.get(entry.conversationId);
+            if (target && target.status !== "closed" && entry.state === "idle") {
+              target.status = "idle";
+            }
+          }
+        }
+        return;
+      }
+      if (call.name === "send_message" && status === "completed") {
+        const recipient = parseSendMessageInput(call.args)?.recipient;
+        if (!recipient) return;
+        receivedReply.delete(recipient);
+        const target = byId.get(recipient);
+        if (target && target.status === "idle") target.status = "running";
+      }
+    });
+
+    if (!meta) return null;
+    return {
+      fingerprint: meta.fingerprint,
+      mtimeMs: meta.mtimeMs,
+      value: {
+        entries: [...byId.values()],
+        receivedReply: [...receivedReply],
+        mtimeMs: meta.mtimeMs,
+      },
+    };
+  });
 }
 
 async function readTranscriptSubagents(
@@ -359,98 +584,26 @@ async function readTranscriptSubagents(
   excludedIds: Set<string>,
 ): Promise<{ subagents: SwarmSubagentSummary[]; mtimeMs: number | null }> {
   const transcriptPath = defaultTranscriptPath(appDataDir, nativeSessionId);
+  const cached = await scanRootTranscriptSubagents(transcriptPath, nativeSessionId);
+  if (!cached) {
+    return { subagents: [], mtimeMs: null };
+  }
+
   const byId = new Map<string, SwarmSubagentSummary>();
-  const pending: PendingRootCall[] = [];
-  const receivedReply = new Set<string>();
+  for (const entry of cached.entries) {
+    if (excludedIds.has(entry.conversationId)) continue;
+    byId.set(entry.conversationId, { ...entry });
+  }
 
-  const mtimeMs = await visitJsonlLines(transcriptPath, (line) => {
-    const step = parseRawStep(line);
-    if (!step) return;
-    if (step.type === "PLANNER_RESPONSE") {
-      pending.length = 0;
-      for (const call of parseRawToolCalls(step)) {
-        const name = typeof call.name === "string" ? call.name : "tool";
-        pending.push({ name, args: decodeTranscriptArgs(call.args) });
-      }
-      return;
-    }
-    if (step.type === "SYSTEM_MESSAGE" && typeof step.content === "string") {
-      const sender = SENDER_RE.exec(step.content)?.[1];
-      if (!sender) return;
-      if (sender === "system") {
-        const idleMatch = IDLE_NOTICE_RE.exec(extractSystemMessageBody(step.content));
-        if (!idleMatch) return;
-        const id = idleMatch[1]!;
-        const target = byId.get(id);
-        if (target && target.status !== "closed") target.status = "idle";
-        receivedReply.delete(id);
-        return;
-      }
-      const target = byId.get(sender);
-      if (target && target.status === "running") {
-        receivedReply.add(sender);
-      }
-      return;
-    }
-    if (step.type !== "GENERIC") return;
-    const call = pending.shift();
-    if (!call) return;
-    const rawContent = typeof step.content === "string" ? stripTimestampHeaders(step.content) : "";
-    const status = genericToolStatus(typeof step.status === "string" ? step.status : undefined);
-    if (call.name === "invoke_subagent" && rawContent.includes(SUBAGENT_CREATED_MARKER)) {
-      const created = parseCreatedSubagent(rawContent);
-      if (!created || created.conversationId === nativeSessionId) return;
-      if (excludedIds.has(created.conversationId)) return;
-      const parsed = parseInvokeSubagentInput(call.args);
-      const prompt = parsed?.prompt ? clippedText(parsed.prompt, MAX_PROMPT_LENGTH) : undefined;
-      receivedReply.delete(created.conversationId);
-      byId.set(created.conversationId, {
-        conversationId: created.conversationId,
-        ...(parsed?.role ? { role: parsed.role } : {}),
-        ...(parsed?.typeName ? { typeName: parsed.typeName } : {}),
-        status: "running",
-        ...(prompt ? { prompt } : {}),
-      });
-      return;
-    }
-    if (call.name === "manage_subagents" && status === "completed") {
-      const managed = parseManageSubagentsInput(call.args);
-      if (managed?.action === "kill" && managed.conversationIds) {
-        for (const id of managed.conversationIds) {
-          const target = byId.get(id);
-          if (target) target.status = "closed";
-        }
-      } else if (managed?.action === "kill_all") {
-        for (const target of byId.values()) target.status = "closed";
-      } else if (managed?.action === "list") {
-        const list = parseManagedSubagentsList(rawContent);
-        for (const entry of list ?? []) {
-          const target = byId.get(entry.conversationId);
-          if (target && target.status !== "closed" && entry.state === "idle") {
-            target.status = "idle";
-          }
-        }
-      }
-      return;
-    }
-    if (call.name === "send_message" && status === "completed") {
-      const recipient = parseSendMessageInput(call.args)?.recipient;
-      if (!recipient) return;
-      receivedReply.delete(recipient);
-      const target = byId.get(recipient);
-      if (target && target.status === "idle") target.status = "running";
-    }
-  });
-
-  let maxMtimeMs = mtimeMs;
-  for (const id of receivedReply) {
+  let maxMtimeMs = cached.mtimeMs;
+  for (const id of cached.receivedReply) {
     const target = byId.get(id);
     if (!target || target.status !== "running") continue;
     const childResult = await readChildTranscriptSettlement(
       defaultTranscriptPath(appDataDir, id),
     );
     if (childResult.settled) target.status = "idle";
-    if (maxMtimeMs !== null && childResult.mtimeMs !== null) {
+    if (childResult.mtimeMs !== null) {
       maxMtimeMs = Math.max(maxMtimeMs, childResult.mtimeMs);
     }
   }

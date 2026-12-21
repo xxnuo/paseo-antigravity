@@ -566,3 +566,88 @@ test("createSwarmWatchHandler handles disabled, foreign provider, missing agent,
     assert.equal(events.length, 0);
   }
 });
+
+test("createSwarmWatchHandler unwraps PaseoAgentRefetchResult { agent, project } envelope", async () => {
+  const registry = new SessionRegistry();
+  const appDataDir = path.join(TMP_ROOT, "sub-envelope-app");
+  await writeFileEnsured(
+    swarmPath(appDataDir, "nat-env-live", "members.json"),
+    JSON.stringify({
+      title: "Envelope Live Swarm",
+      members: { a: { conversation_id: "wa", phase: "working", killed: false } },
+    }),
+  );
+  await writeFileEnsured(
+    swarmPath(appDataDir, "nat-env-closed", "members.json"),
+    JSON.stringify({
+      title: "Envelope Closed Swarm",
+      members: { b: { conversation_id: "wb", phase: "waiting", killed: false } },
+    }),
+  );
+  registry.register("sess-env-live", {
+    nativeSessionId: "nat-env-live",
+    appDataDir,
+    cwd: TMP_ROOT,
+    providerId: "better-paseo-antigravity",
+  });
+  registry.setDefaultAppDataDir("better-paseo-antigravity", appDataDir);
+
+  // Live runtimeInfo.sessionId inside { agent, project }
+  {
+    const controller = new AbortController();
+    const events: SwarmWatchEvent[] = [];
+    const handler = createSwarmWatchHandler({ registry, isEnabled: () => true, pollIntervalMs: 15 });
+    const done = handler(
+      { agentId: "a-env-live" },
+      fakeContext(
+        async () => ({
+          agent: {
+            provider: "better-paseo-antigravity",
+            runtimeInfo: { sessionId: "sess-env-live" },
+            persistence: null,
+          },
+          project: null,
+        }),
+        events,
+        controller.signal,
+      ),
+    );
+    await waitFor(() => events.length >= 1);
+    controller.abort();
+    await done;
+    assert.equal(events[0]?.status, "active");
+    if (events[0]?.status === "active") {
+      assert.equal(events[0].snapshot.title, "Envelope Live Swarm");
+    }
+  }
+
+  // Closed persistence fallback inside { agent, project }
+  {
+    const controller = new AbortController();
+    const events: SwarmWatchEvent[] = [];
+    const handler = createSwarmWatchHandler({ registry, isEnabled: () => true, pollIntervalMs: 15 });
+    const done = handler(
+      { agentId: "a-env-closed" },
+      fakeContext(
+        async () => ({
+          agent: {
+            provider: "better-paseo-antigravity",
+            persistence: {
+              metadata: { pluginProviderPersistence: { version: 1, data: { sessionId: "nat-env-closed" } } },
+            },
+          },
+          project: null,
+        }),
+        events,
+        controller.signal,
+      ),
+    );
+    await waitFor(() => events.length >= 1);
+    controller.abort();
+    await done;
+    assert.equal(events[0]?.status, "active");
+    if (events[0]?.status === "active") {
+      assert.equal(events[0].snapshot.title, "Envelope Closed Swarm");
+    }
+  }
+});

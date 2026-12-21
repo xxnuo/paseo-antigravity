@@ -105,12 +105,14 @@ export function createSwarmWatchHandler(deps: SwarmWatchHandlerDeps) {
     };
 
     const resolveTarget = async (): Promise<ResolvedSwarmTarget | null> => {
-      let agent: unknown;
+      let refreshed: unknown;
       try {
-        agent = await context.paseo.agents.ref(input.agentId).refresh();
+        refreshed = await context.paseo.agents.ref(input.agentId).refresh();
       } catch {
         return null;
       }
+      const agent =
+        isRecord(refreshed) && isRecord(refreshed.agent) ? refreshed.agent : refreshed;
       if (!isRecord(agent)) return null;
       const providerId = agent.provider;
       if (typeof providerId !== "string" || !isOwnedProviderId(providerId)) {

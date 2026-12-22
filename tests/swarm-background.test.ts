@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { AcpStreamMessage, AcpToolCallSnapshot } from "@getpaseo/plugin/server/acp";
+import { NativeToolCards } from "../server/subagent-definitions";
 import { Watch } from "../server/watch.ts";
 import { BackgroundTasks } from "../server/background-tasks.ts";
 import { mapToolCall } from "../server/tool-calls.ts";
@@ -23,8 +24,6 @@ function harness(stall = 150) {
 for (const extra of [
   { name: "swarm_wait", rawInput: { since: 0 } },
   { title: "swarm_wait", rawInput: { since: 0 } },
-  { name: "post_message", rawInput: { text: "hello" } },
-  { title: "post_message", rawInput: { text: "hello" } },
   { name: "swarm", rawInput: { action: "add", name: "worker" } },
   { title: "swarm", rawInput: { action: "add", name: "worker" } },
 ]) {
@@ -45,6 +44,38 @@ for (const extra of [
   });
 }
 
+for (const name of ["post_message", "read_board"]) {
+  for (const field of ["name", "title"]) {
+    test(`${name} identified by ${field} ignores quoted commands on sparse completion`, () => {
+      const { w, tool } = harness();
+      tool({ [field]: name, kind: "other", status: "in_progress", rawInput: { text: "hello" } }, 10);
+      assert.deepEqual(w.check(200), {});
+      tool({ status: "completed", title: "new title", rawOutput: "task id: quoted board text" }, 210);
+      assert.deepEqual(w.check(359), {});
+      assert.deepEqual(w.check(360), { stall: "turn" });
+    });
+  }
+}
+
+test("board identity is scoped to native session and distinct from direct and wrapped MCP", () => {
+  const cards = new NativeToolCards();
+  const map = (sessionId: string, update: object) => {
+    const result = cards.map({ jsonrpc: "2.0", method: "session/update", params: { sessionId,
+      update: { sessionUpdate: "tool_call_update", toolCallId: "same", ...update } } } as AcpStreamMessage);
+    return JSON.stringify(result);
+  };
+  map("first", { title: "read_board" });
+  map("direct", { title: "read_board", name: "mcp_paseo_read_board" });
+  map("wrapped", { title: "read_board", name: "call_mcp_tool" });
+  map("structured", { title: "read_board", mcp: { server: "paseo", tool: "read_board" } });
+  const sparse = { title: "changed", rawOutput: "SECRET", status: "failed" };
+  assert.doesNotMatch(map("first", sparse), /SECRET/);
+  assert.doesNotMatch(map("first", { ...sparse, title: "mcp_paseo_other" }), /SECRET/);
+  for (const id of ["other", "direct", "wrapped", "structured"]) assert.match(map(id, sparse), /SECRET/);
+  cards.clear();
+  assert.match(map("first", sparse), /SECRET/);
+});
+
 for (const action of ["status", "models", "title", "kill", "model", undefined, 123]) {
   test(`swarm with non-add action never creates a background guard: ${String(action)}`, () => {
     const b = new BackgroundTasks();
@@ -57,6 +88,18 @@ for (const action of ["status", "models", "title", "kill", "model", undefined, 1
     assert.deepEqual(w.check(160), { stall: "turn" });
   });
 }
+
+test("title-only board permissions protect sparse output from command detection", () => {
+  for (const title of ["read_board", "post_message"]) {
+    const { w, frame, tool } = harness();
+    frame("in", { id: "perm", method: "session/request_permission", params: {
+      sessionId: "s", toolCall: { toolCallId: "tool", title, kind: "other" },
+    } }, 10);
+    frame("out", { id: "perm", result: {} }, 20);
+    tool({ kind: "other", status: "completed", rawOutput: "task id: quoted" }, 30);
+    assert.deepEqual(w.check(180), { stall: "turn" });
+  }
+});
 
 test("swarm(action:add) in permission frame only and sparse title frames create turn guard", () => {
   const { w, frame } = harness();
@@ -124,13 +167,13 @@ test("swarm tool cards map bounded plain_text bot cards and preserve MCP separat
         model: "fast",
         brief: " Implement feature ",
       },
-      output: { text: "Spawned" },
+      output: { text: "Spawned", members: [{ name: "worker-1" }] },
     }).detail,
     {
       type: "plain_text",
       icon: "bot",
       label: "Swarm: add worker-1",
-      text: "Action: add\nName: worker-1\nWorkspace: share\nModel: fast\n\nImplement feature\n\nSpawned",
+      text: "Action: add\nName: worker-1\nMembers: 1",
     },
   );
   assert.deepEqual(card({ name: "swarm", input: { action: "status" } }).detail, {
@@ -153,11 +196,11 @@ test("swarm tool cards map bounded plain_text bot cards and preserve MCP separat
 
   assert.deepEqual(
     card({ name: "post_message", input: { text: " Ready " }, output: "ok" }).detail,
-    { type: "plain_text", icon: "bot", label: "Post message", text: "Ready\n\nok" },
+    { type: "plain_text", icon: "bot", label: "Post message" },
   );
   assert.deepEqual(
     card({ name: "read_board", input: { channel: "dev", since: 0 }, output: { content: "[]" } }).detail,
-    { type: "plain_text", icon: "bot", label: "Read board", text: "Channel: dev\nSince: 0\n\n[]" },
+    { type: "plain_text", icon: "bot", label: "Read board", text: "Channel: dev\nSince: 0" },
   );
   assert.deepEqual(
     card({ name: "read_board", input: { since: "5" } }).detail,
@@ -165,7 +208,7 @@ test("swarm tool cards map bounded plain_text bot cards and preserve MCP separat
   );
   assert.deepEqual(
     card({ name: "swarm_wait", input: { since: 3, mentions_only: false }, output: "woke" }).detail,
-    { type: "plain_text", icon: "bot", label: "Wait for board", text: "Since: 3\nMentions only: false\n\nwoke" },
+    { type: "plain_text", icon: "bot", label: "Wait for board", text: "Since: 3\nMentions only: false" },
   );
   assert.deepEqual(
     card({ name: "swarm_wait", input: { since: "7" } }).detail,
@@ -181,9 +224,32 @@ test("swarm tool cards map bounded plain_text bot cards and preserve MCP separat
     assert.deepEqual(mcp.detail, { type: "unknown", input: { text: "x" }, output: null });
   }
 
-  // Failed output is clipped cleanly.
-  const large = "x".repeat(5000) + "TAIL";
-  const failed = card({ name: "post_message", status: "failed", input: { text: large }, output: { output: large } });
-  assert.equal(failed.detail?.type, "plain_text");
-  assert.ok(typeof failed.output === "string" && failed.output.length <= 4096 && !failed.output.includes("TAIL"));
+  assert.deepEqual(card({ title: "read_board", output: [{ text: "private" }] }).detail,
+    { type: "plain_text", icon: "bot", label: "Read board", text: "Messages: 1" });
+});
+
+test("board cards never echo posts, JSON lists, replies or tokens, even as failed row errors", () => {
+  const messages = [{ text: "Private board post", token: "SENSITIVE_TOKEN" }];
+  const json = JSON.stringify(messages);
+  const outputs: AcpToolCallSnapshot["output"][] = [
+    json, messages, { messages }, { members: messages }, { content: json },
+    { text: json }, { output: json }, "Private board post: SENSITIVE_TOKEN",
+  ];
+  for (const name of ["read_board", "swarm_wait", "post_message", "swarm"]) {
+    for (const status of ["completed", "failed"] as const) {
+      for (const output of outputs) {
+        const mapped = card({ name, status, title: json, input: {
+          action: json, name: json, channel: json, since: json, brief: json,
+          text: "Private board reply: SENSITIVE_TOKEN", workspace: json, model: json,
+        }, output });
+        assert.ok(mapped.detail?.type === "plain_text");
+        assert.ok(!mapped.detail.text?.includes(json));
+        assert.doesNotMatch(JSON.stringify(mapped), /Private board|SENSITIVE_TOKEN/);
+        assert.equal(mapped.input, null);
+        assert.equal(mapped.output, status === "failed" ? "Board operation failed." : null);
+      }
+    }
+  }
+  assert.deepEqual(card({ name: "swarm_wait", input: { channel: "dev" }, output: { messages } }).detail,
+    { type: "plain_text", icon: "bot", label: "Wait for board", text: "Channel: dev\nMessages: 1" });
 });

@@ -10,18 +10,13 @@ import { type ComponentType, useEffect, useMemo, useRef, useState } from "react"
 import { Pressable, Text, View } from "react-native";
 import type { ZodType, input as ZodInput } from "zod";
 import { isOwnedProviderId } from "../shared/provider-id";
+import type { SwarmBoardSnapshot, SwarmMember, SwarmWatchEvent } from "../shared/swarm";
+import { isKilledMember } from "../shared/swarm";
 import { messages } from "./messages";
+import { type SwarmPanelInputContext, clipText, formatBoardTime } from "./swarm-board-panel";
 
 type PluginTheme = PluginHostProps["theme"];
 type WireInput<Value> = Value extends Uint8Array ? Uint8Array : Value;
-import {
-  type SwarmBoardSnapshot,
-  type SwarmMember,
-  type SwarmPanelInputContext,
-  type SwarmWatchEvent,
-  clipText,
-  formatBoardTime,
-} from "./swarm-board-panel";
 
 export interface ComposerPillPropsLike {
   icon: string;
@@ -65,7 +60,6 @@ export interface SwarmPillPopoverProps extends PluginHostProps {
   workspaceId: string;
   agentId: string;
   close(): void;
-  openScreen(input: { screenId: string; params?: Record<string, string> }): void;
 }
 
 export interface SwarmPillViewProps {
@@ -82,7 +76,6 @@ export interface SwarmPillViewProps {
 export interface SwarmPillItemComponentProps extends PluginHostProps {
   workspaceId: string;
   agentId: string;
-  openScreen?: (input: { screenId: string; params?: Record<string, string> }) => void;
   openPopover?: (Content: ComponentType<SwarmPillPopoverProps>) => void;
   close?: () => void;
 }
@@ -143,21 +136,17 @@ interface SwarmActivitySummary {
   tone: "muted" | "accent" | "success";
 }
 
-const { ScrollView } = PluginUi;
-
 function summarizeSwarmActivity(event?: SwarmWatchEvent | null): SwarmActivitySummary | null {
   if (!event || event.status !== "active") return null;
   const { snapshot } = event;
-  const liveMembers = snapshot.members.filter((m) => !m.killed);
+  const liveMembers = snapshot.members.filter((m) => !isKilledMember(m));
   const workingMembers = liveMembers.filter((m) => m.phase === "working").length;
-  const liveWorkers = liveMembers.filter((m) => m.role !== "coordinator");
-  const hasActiveSwarm = liveWorkers.length > 0 || workingMembers > 0;
   const activeSubagents = snapshot.subagents.filter((s) => s.status !== "closed").length;
   const runningSubagents = snapshot.subagents.filter((s) => s.status === "running").length;
 
-  if (!hasActiveSwarm && activeSubagents === 0) return null;
+  if (liveMembers.length === 0 && activeSubagents === 0) return null;
 
-  if (hasActiveSwarm) {
+  if (liveMembers.length > 0) {
     return {
       snapshot,
       liveMembers,
@@ -171,8 +160,8 @@ function summarizeSwarmActivity(event?: SwarmWatchEvent | null): SwarmActivitySu
 
   return {
     snapshot,
-    liveMembers: [],
-    workingMembers: 0,
+    liveMembers,
+    workingMembers,
     activeSubagents,
     runningSubagents,
     mode: "subagents",
@@ -185,16 +174,13 @@ function SwarmPillPopoverContent({
   layout,
   summary,
   onOpenBoard,
-  inPopover = false,
 }: {
   theme: PluginTheme;
   layout: PluginHostProps["layout"];
   summary: SwarmActivitySummary;
   onOpenBoard?: () => void;
-  inPopover?: boolean;
 }) {
   const { t, locale } = useTranslation(messages);
-  const pad = layout.compact ? 10 : 12;
   const latestPosts = useMemo(
     () =>
       [...summary.snapshot.board]
@@ -202,266 +188,152 @@ function SwarmPillPopoverContent({
         .slice(0, 5),
     [summary.snapshot.board],
   );
-  const activeSubagentList = useMemo(
-    () => summary.snapshot.subagents.filter((sub) => sub.status !== "closed"),
-    [summary.snapshot.subagents],
-  );
 
-  const containerStyle = inPopover
-    ? { flex: 1, minHeight: 0 }
-    : {
+  return (
+    <View
+      style={{
         backgroundColor: theme.colors.surface1,
         borderWidth: 1,
         borderColor: theme.colors.border,
         borderRadius: 10,
-        maxHeight: 420,
-        overflow: "hidden" as const,
-      };
-
-  return (
-    <View style={containerStyle}>
-      <ScrollView
-        style={{ flex: 1 }}
-        contentContainerStyle={{ padding: pad, gap: 10 }}
-      >
-        {summary.liveMembers.length > 0 ? (
-          <View style={{ gap: 6 }}>
-            <Text
-              accessibilityLanguage={locale}
-              style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}
-            >
-              {t("swarmMembersSection")}
-            </Text>
-            <View style={{ gap: 4 }}>
-              {summary.liveMembers.map((member) => {
-                const rowStyle = {
-                  flexDirection: "row" as const,
-                  alignItems: "center" as const,
-                  justifyContent: "space-between" as const,
+        padding: layout.compact ? 10 : 12,
+        gap: 10,
+      }}
+    >
+      {summary.liveMembers.length > 0 ? (
+        <View style={{ gap: 6 }}>
+          <Text
+            accessibilityLanguage={locale}
+            style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}
+          >
+            {t("swarmMembersSection")}
+          </Text>
+          <View style={{ gap: 4 }}>
+            {summary.liveMembers.map((member) => (
+              <View
+                key={`${member.name}:${member.conversationId}`}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
                   gap: 8,
-                  paddingVertical: 2,
-                };
-                const content = (
-                  <>
-                    <Text
-                      accessibilityLanguage={locale}
-                      style={{ color: theme.colors.foreground, fontSize: 12 }}
-                    >
-                      {member.name}
-                    </Text>
-                    <Text
-                      accessibilityLanguage={locale}
-                      style={{
-                        color: memberPhaseColor(theme, member.phase),
-                        fontSize: 11,
-                        fontWeight: "600",
-                      }}
-                    >
-                      {member.phase === "working"
-                        ? t("swarmPhaseWorking")
-                        : member.phase === "waiting"
-                          ? t("swarmPhaseWaiting")
-                          : member.phase === "stopped"
-                            ? t("swarmPhaseStopped")
-                            : member.phase === "killed"
-                              ? t("swarmPhaseKilled")
-                              : t("swarmPhaseUnknown")}
-                    </Text>
-                  </>
-                );
-                return onOpenBoard ? (
-                  <Pressable
-                    key={`${member.name}:${member.conversationId}`}
-                    accessibilityRole="button"
-                    onPress={onOpenBoard}
-                    style={rowStyle}
-                  >
-                    {content}
-                  </Pressable>
-                ) : (
-                  <View
-                    key={`${member.name}:${member.conversationId}`}
-                    style={rowStyle}
-                  >
-                    {content}
-                  </View>
-                );
-              })}
-            </View>
-          </View>
-        ) : null}
-
-        {summary.liveMembers.length === 0 && activeSubagentList.length > 0 ? (
-          <View style={{ gap: 6 }}>
-            <Text
-              accessibilityLanguage={locale}
-              style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}
-            >
-              {t("swarmSubagentsSection")}
-            </Text>
-            <View style={{ gap: 4 }}>
-              {activeSubagentList.map((sub) => {
-                const rowStyle = {
-                  flexDirection: "row" as const,
-                  alignItems: "center" as const,
-                  justifyContent: "space-between" as const,
-                  gap: 8,
-                  paddingVertical: 2,
-                };
-                const content = (
-                  <>
-                    <Text
-                      accessibilityLanguage={locale}
-                      style={{ color: theme.colors.foreground, fontSize: 12 }}
-                    >
-                      {sub.role || sub.typeName || sub.conversationId}
-                    </Text>
-                    <Text
-                      accessibilityLanguage={locale}
-                      style={{
-                        color:
-                          sub.status === "running"
-                            ? theme.colors.statusSuccess
-                            : theme.colors.foregroundMuted,
-                        fontSize: 11,
-                        fontWeight: "600",
-                      }}
-                    >
-                      {sub.status === "running"
-                        ? t("swarmSubagentRunning")
-                        : t("swarmSubagentIdle")}
-                    </Text>
-                  </>
-                );
-                return onOpenBoard ? (
-                  <Pressable
-                    key={sub.conversationId}
-                    accessibilityRole="button"
-                    onPress={onOpenBoard}
-                    style={rowStyle}
-                  >
-                    {content}
-                  </Pressable>
-                ) : (
-                  <View key={sub.conversationId} style={rowStyle}>
-                    {content}
-                  </View>
-                );
-              })}
-            </View>
-          </View>
-        ) : null}
-
-        {summary.mode === "swarm" || latestPosts.length > 0 ? (
-          <View style={{ gap: 6 }}>
-            <Text
-              accessibilityLanguage={locale}
-              style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}
-            >
-              {t("swarmBoardSection")}
-            </Text>
-            {latestPosts.length === 0 ? (
-              <Text
-                accessibilityLanguage={locale}
-                style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+                }}
               >
-                {t("swarmEmptyBoard")}
-              </Text>
-            ) : (
-              <View style={{ gap: 6 }}>
-                {latestPosts.map((post) => {
-                  const cardStyle = {
-                    backgroundColor: theme.colors.surface0,
-                    borderWidth: 1,
-                    borderColor: theme.colors.border,
-                    borderRadius: 8,
-                    padding: 8,
-                    gap: 2,
-                  };
-                  const content = (
-                    <>
-                      <View
-                        style={{
-                          flexDirection: "row",
-                          justifyContent: "space-between",
-                          gap: 6,
-                        }}
-                      >
-                        <Text
-                          accessibilityLanguage={locale}
-                          style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "600" }}
-                        >
-                          {`#${post.seq} ${post.agent}`}
-                        </Text>
-                        <Text
-                          accessibilityLanguage={locale}
-                          style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
-                        >
-                          {formatBoardTime(post.time)}
-                        </Text>
-                      </View>
-                      <Text
-                        accessibilityLanguage={locale}
-                        numberOfLines={2}
-                        style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
-                      >
-                        {clipText(post.text, 120)}
-                      </Text>
-                    </>
-                  );
-                  return onOpenBoard ? (
-                    <Pressable
-                      key={post.seq}
-                      accessibilityRole="button"
-                      onPress={onOpenBoard}
-                      style={cardStyle}
-                    >
-                      {content}
-                    </Pressable>
-                  ) : (
-                    <View key={post.seq} style={cardStyle}>
-                      {content}
-                    </View>
-                  );
-                })}
+                <Text
+                  accessibilityLanguage={locale}
+                  style={{ color: theme.colors.foreground, fontSize: 12 }}
+                >
+                  {member.name}
+                </Text>
+                <Text
+                  accessibilityLanguage={locale}
+                  style={{
+                    color: memberPhaseColor(theme, member.phase),
+                    fontSize: 11,
+                    fontWeight: "600",
+                  }}
+                >
+                  {member.phase === "working"
+                    ? t("swarmPhaseWorking")
+                    : member.phase === "waiting"
+                      ? t("swarmPhaseWaiting")
+                      : member.phase === "stopped"
+                        ? t("swarmPhaseStopped")
+                        : member.phase === "killed"
+                          ? t("swarmPhaseKilled")
+                          : t("swarmPhaseUnknown")}
+                </Text>
               </View>
-            )}
+            ))}
           </View>
-        ) : null}
-      </ScrollView>
+        </View>
+      ) : null}
+
+      <View style={{ gap: 6 }}>
+        <Text
+          accessibilityLanguage={locale}
+          style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}
+        >
+          {t("swarmBoardSection")}
+        </Text>
+        {latestPosts.length === 0 ? (
+          <Text
+            accessibilityLanguage={locale}
+            style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+          >
+            {t("swarmEmptyBoard")}
+          </Text>
+        ) : (
+          <View style={{ gap: 6 }}>
+            {latestPosts.map((post) => (
+              <View
+                key={post.seq}
+                style={{
+                  backgroundColor: theme.colors.surface0,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  borderRadius: 8,
+                  padding: 8,
+                  gap: 2,
+                }}
+              >
+                <View
+                  style={{
+                    flexDirection: "row",
+                    justifyContent: "space-between",
+                    gap: 6,
+                  }}
+                >
+                  <Text
+                    accessibilityLanguage={locale}
+                    style={{ color: theme.colors.foreground, fontSize: 11, fontWeight: "600" }}
+                  >
+                    {`#${post.seq} ${post.agent}`}
+                  </Text>
+                  <Text
+                    accessibilityLanguage={locale}
+                    style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                  >
+                    {formatBoardTime(post.time)}
+                  </Text>
+                </View>
+                <Text
+                  accessibilityLanguage={locale}
+                  numberOfLines={2}
+                  style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+                >
+                  {clipText(post.text, 120)}
+                </Text>
+              </View>
+            ))}
+          </View>
+        )}
+      </View>
 
       {onOpenBoard ? (
-        <View
+        <Pressable
+          accessibilityRole="button"
+          onPress={onOpenBoard}
           style={{
-            padding: pad,
-            borderTopWidth: 1,
-            borderTopColor: theme.colors.border,
+            backgroundColor: theme.colors.accent,
+            borderRadius: 8,
+            paddingHorizontal: 12,
+            paddingVertical: 8,
+            alignItems: "center",
+            justifyContent: "center",
           }}
         >
-          <Pressable
-            accessibilityRole="button"
-            onPress={onOpenBoard}
+          <Text
+            accessibilityLanguage={locale}
             style={{
-              backgroundColor: theme.colors.accent,
-              borderRadius: 8,
-              paddingHorizontal: 12,
-              paddingVertical: 8,
-              alignItems: "center",
-              justifyContent: "center",
+              color: theme.colors.accentForeground,
+              fontSize: 12,
+              fontWeight: "600",
             }}
           >
-            <Text
-              accessibilityLanguage={locale}
-              style={{
-                color: theme.colors.accentForeground,
-                fontSize: 12,
-                fontWeight: "600",
-              }}
-            >
-              {t("swarmOpenBoard")}
-            </Text>
-          </Pressable>
-        </View>
+            {t("swarmOpenBoard")}
+          </Text>
+        </Pressable>
       ) : null}
     </View>
   );
@@ -582,9 +454,14 @@ export function createSwarmPillItem<
 
   const mapInput = options.mapInput ?? defaultMapInput;
 
+  function targetKey(props: SwarmPillItemComponentProps) {
+    return `${props.host?.id ?? ""}:${props.workspaceId}:${props.agentId}`;
+  }
+
   function SwarmPillItemSubscribed(props: SwarmPillItemComponentProps) {
     const workspaceLayout = useWorkspaceLayoutHook ? useWorkspaceLayoutHook(props.workspaceId) : null;
-    const key = `${props.workspaceId}:${props.agentId}`;
+    const key = targetKey(props);
+    const canOpen = !!options.onOpenBoard || typeof workspaceLayout?.open === "function";
     const [state, setState] = useState<{ key: string; event: SwarmWatchEvent } | null>(null);
     const latestEventRef = useRef<{ key: string; event: SwarmWatchEvent } | null>(null);
     const popoverListenersRef = useRef<Set<() => void> | null>(null);
@@ -608,7 +485,19 @@ export function createSwarmPillItem<
       }
     });
 
-    const event = state && state.key === key ? state.event : null;
+    const disconnected = subscription.status === "closed" || subscription.status === "error";
+    useEffect(() => {
+      const clear = () => {
+        latestEventRef.current = null;
+        for (const listener of popoverListenersRef.current!) listener();
+      };
+      if (disconnected) {
+        setState(null);
+        clear();
+      }
+      return clear;
+    }, [disconnected]);
+    const event = !disconnected && state?.key === key ? state.event : null;
     const errorMessage = subscription.status === "error" ? subscription.error.message : null;
     const loading = subscription.status === "connecting" && !event;
 
@@ -616,7 +505,6 @@ export function createSwarmPillItem<
       workspaceId: string,
       agentId: string,
       closeFn?: () => void,
-      openScreenFn?: (input: { screenId: string; params?: Record<string, string> }) => void,
     ) => {
       if (options.onOpenBoard) {
         options.onOpenBoard({ workspaceId, agentId, panelId: options.panelId });
@@ -633,18 +521,7 @@ export function createSwarmPillItem<
           closeFn?.();
           return;
         } catch {
-          // Fall through if the host rejects the requested layout placement.
-        }
-      }
-      if (typeof openScreenFn === "function") {
-        try {
-          openScreenFn({
-            screenId: options.panelId,
-            params: { workspaceId, agentId },
-          });
-          closeFn?.();
-        } catch {
-          // Ignore unavailable navigation target on older hosts.
+          // The board is an agent panel, not a screen. Keep the preview open.
         }
       }
     };
@@ -652,7 +529,7 @@ export function createSwarmPillItem<
     const PopoverContent = useMemo<ComponentType<SwarmPillPopoverProps>>(
       () =>
         function SwarmPillPopover(popoverProps: SwarmPillPopoverProps) {
-          const popoverKey = `${popoverProps.workspaceId}:${popoverProps.agentId}`;
+          const popoverKey = targetKey(popoverProps);
           const readLatest = () => {
             const current = latestEventRef.current;
             return current && current.key === popoverKey ? current : null;
@@ -685,19 +562,13 @@ export function createSwarmPillItem<
               theme={popoverProps.theme}
               layout={popoverProps.layout}
               summary={summary}
-              inPopover
-              onOpenBoard={() =>
-                openBoardFrom(
-                  popoverProps.workspaceId,
-                  popoverProps.agentId,
-                  popoverProps.close,
-                  popoverProps.openScreen,
-                )
-              }
+              onOpenBoard={canOpen ? () =>
+                openBoardFrom(popoverProps.workspaceId, popoverProps.agentId, popoverProps.close)
+                : undefined}
             />
           );
         },
-      [key],
+      [key, canOpen],
     );
 
     if (ComposerPillComponent && typeof props.openPopover === "function") {
@@ -721,9 +592,7 @@ export function createSwarmPillItem<
         event={event}
         loading={loading}
         errorMessage={errorMessage}
-        onOpenBoard={() =>
-          openBoardFrom(props.workspaceId, props.agentId, props.close, props.openScreen)
-        }
+        onOpenBoard={canOpen ? () => openBoardFrom(props.workspaceId, props.agentId, props.close) : undefined}
       />
     );
   }
@@ -734,7 +603,7 @@ export function createSwarmPillItem<
     if (provider !== null && !isOwnedProviderId(provider)) {
       return null;
     }
-    return <SwarmPillItemSubscribed {...props} />;
+    return <SwarmPillItemSubscribed key={targetKey(props)} {...props} />;
   }
 
   return function SwarmPillItem(props: SwarmPillItemComponentProps) {
@@ -742,6 +611,6 @@ export function createSwarmPillItem<
     if (useAgentHook) {
       return <SwarmPillItemWithAgent {...props} />;
     }
-    return <SwarmPillItemSubscribed {...props} />;
+    return <SwarmPillItemSubscribed key={targetKey(props)} {...props} />;
   };
 }

@@ -1,5 +1,6 @@
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import { Activity } from "./activity";
+import { BOARD_TOOLS } from "./board-tools";
 import { BackgroundTasks } from "./background-tasks";
 import { relayedSubagentToolCallId } from "./vendor";
 
@@ -99,9 +100,7 @@ const TRACKED_TITLES = new Set([
   "run_command",
   "invoke_subagent",
   "schedule",
-  "swarm",
-  "swarm_wait",
-  "post_message",
+  ...BOARD_TOOLS,
 ]);
 
 function isBareCompactPrompt(prompt: unknown): boolean {
@@ -192,11 +191,23 @@ export class Watch {
     if (!s || s.prompts.size !== 1) return undefined;
     return s.prompts.values().next().value;
   }
+  // Register the still-unanswered RPC before settling the predecessor. It has
+  // no SDK turn of its own, but remains visible to Stop and canContinue().
+  retainSteer(sessionId: string, fromId: Id, wireId: Id, now: number): void {
+    const s = this.sessions.get(sessionId);
+    if (!s?.prompts.has(fromId) || this.calls.has(wireId)) throw new Error("Lost pending steer");
+    this.calls.set(wireId, { method: "session/prompt", session: sessionId, at: now });
+    s.prompts.add(wireId);
+    const cancelAt = s.cancelPrompts.get(fromId);
+    if (cancelAt !== undefined) s.cancelPrompts.set(wireId, cancelAt);
+  }
+
   /** Transfer active prompt tracking across a native wire steer without ending the turn. */
   handoffPrompt(sessionId: string, fromId: Id, toId: Id, now: number): boolean {
     const s = this.sessions.get(sessionId);
     const call = this.calls.get(fromId);
-    if (!s || !call || call.method !== "session/prompt" || call.session !== sessionId || !s.prompts.has(fromId))
+    if (!s || !call || call.method !== "session/prompt" || call.session !== sessionId ||
+        !this.turn || call.turn !== this.turn || !s.prompts.has(fromId) || this.calls.has(toId))
       return false;
     this.calls.delete(fromId);
     this.calls.set(toId, call);
@@ -205,13 +216,11 @@ export class Watch {
     const cancelAt = s.cancelPrompts.get(fromId);
     if (cancelAt !== undefined) {
       s.cancelPrompts.delete(fromId);
-      if (!s.cancelPrompts.has(toId)) s.cancelPrompts.set(toId, cancelAt);
+      s.cancelPrompts.set(toId, cancelAt);
     }
-    if (this.turn && call.turn === this.turn) {
-      this.turn.trailingText = false;
-      this.quietSince = undefined;
-      this.activity.resetQuiet(now);
-    }
+    this.turn.trailingText = false;
+    this.quietSince = undefined;
+    this.activity.resetQuiet(now);
     this.reconcileRecovery(now);
     return true;
   }
@@ -448,6 +457,7 @@ export class Watch {
       for (const [id, at] of s.cancelApprovals)
         s.cancelApprovals.set(id, rebase(at));
     }
+    return rebase;
   }
   observe(direction: "out" | "in", frame: AcpStreamMessage, now: number): void {
     this.observeFrame(direction, frame, now);
@@ -683,6 +693,14 @@ export class Watch {
     const s = this.sessions.get(delivery.sessionId);
     return Boolean(s && (s.cancelPrompts.size || s.cancelTools.size || s.cancelApprovals.size));
   }
+  cancelFailure(now: number): string | undefined {
+    for (const s of this.sessions.values()) {
+      for (const targets of [s.cancelPrompts, s.cancelTools, s.cancelApprovals])
+        for (const at of targets.values())
+          if (now - at >= this.limits.cancel)
+            return "Antigravity did not finish the cancel request in time; closed this session process without resending the message.";
+    }
+  }
   check(now: number): WatchResult {
     for (const call of this.calls.values()) {
       if (
@@ -693,18 +711,8 @@ export class Watch {
           failure: `Antigravity timed out during ${call.method}. Check the local CLI and network, then refresh the session.`,
         };
     }
-    for (const s of this.sessions.values()) {
-      if (
-        [...s.cancelPrompts.values(), ...s.cancelTools.values(),
-          ...s.cancelApprovals.values()].some(
-          (at) => now - at >= this.limits.cancel,
-        )
-      )
-        return {
-          failure:
-            "Antigravity did not finish the cancel request in time; closed this session process without resending the message.",
-        };
-    }
+    const cancelFailure = this.cancelFailure(now);
+    if (cancelFailure) return { failure: cancelFailure };
     let backgroundTurnTasks = 0, backgroundTransportTasks = 0;
     for (const s of this.sessions.values()) {
       const counts = s.background.counts();

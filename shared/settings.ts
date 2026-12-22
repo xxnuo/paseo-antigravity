@@ -19,7 +19,7 @@ export const usageQuotaSettings = defineSettings({
 });
 
 export const LOCAL_ACTIVITY_DEFAULTS = {
-  enabled: true,
+  enabled: false,
 } as const;
 
 export const localActivitySettingsSchema = z.object({

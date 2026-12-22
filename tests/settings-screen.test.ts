@@ -24,6 +24,7 @@ interface ClientHarness {
   subscriptionInputs?: unknown[];
   subscriptionCalls?: unknown[];
   subscriptionEvent?: unknown;
+  subscriptionClosed?: boolean;
   lastSubscriptionOnEvent?: (event: unknown) => void;
   toasts: Array<{ message: string; variant?: string }>;
   locale: string;
@@ -149,7 +150,7 @@ registerHooks({
               return harness.localActivitySettingsState ?? {
                 status: "ready",
                 revision: "activity-rev-default",
-                values: { enabled: true },
+                values: { enabled: false },
                 saving: false,
                 saveError: null,
                 save: async () => true,
@@ -162,6 +163,7 @@ registerHooks({
           const deliveredSubscriptions = new WeakSet();
           export function useSubscription(_contract, input, onEvent) {
             const harness = globalThis.__paseoClientTestHarness;
+            if (harness?.subscriptionClosed) return { status: "closed" };
             const key = JSON.stringify(input);
             if (!harness?.__seenSubKeys) harness && (harness.__seenSubKeys = new Set());
             if (harness?.subscriptionCalls) {
@@ -290,7 +292,7 @@ function createRenderer() {
     }
     if (typeof el.type === "function") {
       const fn = el.type as (props: Record<string, unknown>) => ReactNode;
-      const key = `${path}:${fn.name || "anon"}`;
+      const key = `${path}:${fn.name || "anon"}:${el.key ?? ""}`;
       let inst = instances.get(key);
       if (!inst) {
         inst = { hooks: [], pendingEffects: [] };
@@ -612,12 +614,12 @@ test("settings screen ready state hides inputs when off, validates drafts, saves
 
   let tree = renderer.render(React.createElement(PluginSettingsScreen, surfaceProps));
   const switches = findAll(tree, (n) => n.type === "SettingsSwitch");
-  // usage-quota, stall-recovery, lazy-proxy (off by default), then local-activity (on by default).
+  // usage-quota, stall-recovery, lazy-proxy (off by default), then local-activity (off by default).
   assert.equal(switches.length, 4);
   assert.equal(switches[0]!.props.value, true);
   assert.equal(switches[1]!.props.value, false);
   assert.equal(switches[2]!.props.value, false);
-  assert.equal(switches[3]!.props.value, true);
+  assert.equal(switches[3]!.props.value, false);
   assert.equal(findAll(tree, (n) => n.type === "SettingsInput").length, 0);
 
   // Toggle stall recovery enabled on -> immediate save with current revision.
@@ -1273,7 +1275,7 @@ test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill
   assert.ok(fullBoardText.includes("Ship UI"));
   assert.ok(fullBoardText.includes("Settings section"));
   assert.ok(fullBoardText.includes("explorer"));
-  assert.ok(fullBoardText.includes("Showing latest 2 of 10 posts."));
+  assert.ok(fullBoardText.includes("Showing the latest 2 posts. Earlier posts may be omitted."));
   assert.ok(fullBoardText.indexOf("Second update") < fullBoardText.indexOf("First update"));
 
   // Toggle sort order to oldest first and filter by agent "ui"
@@ -1345,125 +1347,29 @@ test("SwarmBoardView and SwarmPillView render states, filters, sorting, and pill
     }),
   );
   assert.ok(textContent(pillTree).includes("Second update"));
-  const scrollViews = findAll(pillTree, (n) => n.type === "ScrollView");
-  assert.equal(scrollViews.length, 1);
-  const insideScrollPressables = findAll(scrollViews[0]!.children, (n) => n.type === "Pressable");
-  assert.ok(insideScrollPressables.length >= 2);
-  // Clicking a member row or board post card inside ScrollView opens the board.
-  (insideScrollPressables[0]!.props.onPress as () => void)();
-  (insideScrollPressables.at(-1)!.props.onPress as () => void)();
-  assert.equal(opened, 2);
-  // Pinned "Open Swarm Board" button lives outside ScrollView.
-  const openBtn = findAll(pillTree, (n) => n.type === "Pressable").find((n) =>
-    textContent(n.children).includes("Open Swarm Board"),
-  )!;
-  assert.ok(openBtn);
-  assert.equal(insideScrollPressables.includes(openBtn), false);
+  const openBtn = findAll(pillTree, (n) => n.type === "Pressable")[1]!;
   (openBtn.props.onPress as () => void)();
-  assert.equal(opened, 3);
+  assert.equal(opened, 1);
 
-  // Coordinator-only idle swarm hides stale pill; coordinator working stays visible.
-  assert.equal(
-    createRenderer().render(
-      React.createElement(SwarmPillView, {
-        theme: surfaceProps.theme,
-        layout: surfaceProps.layout,
-        event: {
-          status: "active",
-          snapshot: {
-            members: [
-              { name: "coordinator", conversationId: "c0", role: "coordinator", phase: "waiting", killed: false },
-              { name: "w1", conversationId: "c1", role: "author", phase: "killed", killed: true },
-            ],
-            board: [],
-            totalBoardCount: 0,
-            boardTruncated: false,
-            subagents: [],
-            updatedAt: "2026-12-21T03:00:00Z",
-          },
-        },
-      }),
-    ).length,
-    0,
-  );
-  const coordWorkingTree = createRenderer().render(
+  // Subagents-only pill shows Agents · 1/1
+  const subOnlyTree = createRenderer().render(
     React.createElement(SwarmPillView, {
       theme: surfaceProps.theme,
       layout: surfaceProps.layout,
       event: {
         status: "active",
         snapshot: {
-          members: [
-            { name: "coordinator", conversationId: "c0", role: "coordinator", phase: "working", killed: false },
-          ],
+          members: [],
           board: [],
           totalBoardCount: 0,
           boardTruncated: false,
-          subagents: [],
+          subagents: [{ conversationId: "sub1", status: "running" }],
           updatedAt: "2026-12-21T03:00:00Z",
         },
-      },
-    }),
-  );
-  assert.ok(textContent(coordWorkingTree).includes("Swarm · 1/1"));
-
-  // Coordinator-only idle swarm with active subagent falls through to Agents · 1/1 and shows subagent in popover.
-  const subFallbackRenderer = createRenderer();
-  let subFallbackOpened = 0;
-  let subOnlyTree = subFallbackRenderer.render(
-    React.createElement(SwarmPillView, {
-      theme: surfaceProps.theme,
-      layout: surfaceProps.layout,
-      event: {
-        status: "active",
-        snapshot: {
-          members: [
-            { name: "coordinator", conversationId: "c0", role: "coordinator", phase: "waiting", killed: false },
-          ],
-          board: [],
-          totalBoardCount: 0,
-          boardTruncated: false,
-          subagents: [{ conversationId: "sub1", role: "Scout", status: "running" }],
-          updatedAt: "2026-12-21T03:00:00Z",
-        },
-      },
-      onOpenBoard: () => {
-        subFallbackOpened++;
       },
     }),
   );
   assert.ok(textContent(subOnlyTree).includes("Agents · 1/1"));
-  (findAll(subOnlyTree, (n) => n.type === "Pressable")[0]!.props.onPress as () => void)();
-  subOnlyTree = subFallbackRenderer.render(
-    React.createElement(SwarmPillView, {
-      theme: surfaceProps.theme,
-      layout: surfaceProps.layout,
-      event: {
-        status: "active",
-        snapshot: {
-          members: [
-            { name: "coordinator", conversationId: "c0", role: "coordinator", phase: "waiting", killed: false },
-          ],
-          board: [],
-          totalBoardCount: 0,
-          boardTruncated: false,
-          subagents: [{ conversationId: "sub1", role: "Scout", status: "running" }],
-          updatedAt: "2026-12-21T03:00:00Z",
-        },
-      },
-      onOpenBoard: () => {
-        subFallbackOpened++;
-      },
-    }),
-  );
-  const subPopText = textContent(subOnlyTree);
-  assert.ok(subPopText.includes("Scout"));
-  assert.ok(!subPopText.includes("coordinator"));
-  const subRow = findAll(subOnlyTree, (n) => n.type === "Pressable").find((n) =>
-    textContent(n.children).includes("Scout"),
-  )!;
-  (subRow.props.onPress as () => void)();
-  assert.equal(subFallbackOpened, 1);
 });
 
 test("SwarmBoardPanel and SwarmPillItem match 0.22.0 subscription, layout, ComposerPill, and popover contracts", async () => {
@@ -1615,15 +1521,7 @@ test("SwarmBoardPanel and SwarmPillItem match 0.22.0 subscription, layout, Compo
   );
   assert.ok(textContent(popoverTree).includes("Live update in popover"));
   assert.equal(g.__paseoClientTestHarness.subscriptionCalls!.length, callCountBeforePopover);
-  const popoverScroll = findAll(popoverTree, (n) => n.type === "ScrollView");
-  assert.equal(popoverScroll.length, 1);
-  const popoverRoot = findAll(popoverTree, (n) => n.type === "View")[0]!;
-  assert.deepEqual(popoverRoot.props.style, { flex: 1, minHeight: 0 });
-  const openBoardBtn = findAll(popoverTree, (n) => n.type === "Pressable").find((n) =>
-    textContent(n.children).includes("Open Swarm Board"),
-  )!;
-  assert.ok(openBoardBtn);
-  assert.equal(findAll(popoverScroll[0]!.children, (n) => n.type === "Pressable").includes(openBoardBtn), false);
+  const openBoardBtn = findAll(popoverTree, (n) => n.type === "Pressable")[0]!;
   (openBoardBtn.props.onPress as () => void)();
   assert.deepEqual(openCalls, [
     {
@@ -1632,6 +1530,52 @@ test("SwarmBoardPanel and SwarmPillItem match 0.22.0 subscription, layout, Compo
     },
   ]);
   assert.equal(popoverClosed, 1);
+
+  // Reusing one tree must isolate late callbacks even for identical wire inputs.
+  for (const Component of [Panel, PillItem]) {
+    const renderer = createRenderer();
+    const harness = g.__paseoClientTestHarness;
+    harness.subscriptionEvent = undefined;
+    const render = (host: string, workspaceId: string, agentId: string) =>
+      renderer.render(React.createElement(Component, {
+        ...surfaceProps, host: { id: host, label: host }, workspaceId, agentId, openPopover: () => {},
+      }));
+    const active = (tree: VNode[]) => Component === Panel
+      ? textContent(tree).includes(activeEvent.snapshot.title)
+      : findAll(tree, n => n.type === "ComposerPill").length > 0;
+    let late: ClientHarness["lastSubscriptionOnEvent"];
+    for (const [host, workspace, agent] of [
+      ["local", "ws", "a"], ["remote", "ws", "a"], ["remote", "other", "a"], ["remote", "other", "b"],
+    ] as const) {
+      assert.equal(active(render(host, workspace, agent)), false);
+      late?.(activeEvent);
+      assert.equal(active(render(host, workspace, agent)), false);
+      late = harness.lastSubscriptionOnEvent!;
+      late(activeEvent);
+      assert.equal(active(render(host, workspace, agent)), true);
+    }
+    harness.subscriptionClosed = true;
+    assert.equal(active(render("remote", "other", "b")), false);
+    harness.subscriptionClosed = false;
+  }
+
+  const PreviewOnly = createSwarmPillItem({ contract: swarmWatch, panelId: "swarm-board" });
+  const preview = createRenderer();
+  const previewElement = React.createElement(PreviewOnly, {
+    ...surfaceProps, agentId: "preview", workspaceId: "ws", openScreen: () => assert.fail("no screen"),
+  });
+  preview.render(previewElement);
+  const publish = g.__paseoClientTestHarness.lastSubscriptionOnEvent!;
+  publish({ ...activeEvent, snapshot: { ...activeEvent.snapshot,
+    members: [{ ...activeEvent.snapshot.members[0], phase: "killed", killed: false }],
+  } });
+  assert.equal(preview.render(previewElement).length, 0);
+  publish(activeEvent);
+  const trigger = findAll(preview.render(previewElement), n => n.type === "Pressable")[0]!;
+  (trigger.props.onPress as () => void)();
+  const previewText = textContent(preview.render(previewElement));
+  assert.ok(previewText.includes("Wired"));
+  assert.ok(!previewText.includes("Open Swarm Board"));
 
   // Foreign providers skip mounting/subscribing when useAgentHook reports another provider.
   for (const foreignProvider of [

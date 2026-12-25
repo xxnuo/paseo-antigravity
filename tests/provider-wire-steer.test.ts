@@ -7,7 +7,9 @@ import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 import { runAcpProvider } from "@getpaseo/plugin/server/acp";
 import { AsyncResource } from "node:async_hooks";
 import { provider } from "../server/provider.ts";
+import { createTransport } from "../server/transport.ts";
 import { WireSteer } from "../server/wire-steer.ts";
+import { SessionRegistry } from "../server/session-registry.ts";
 
 function makeTempRoot(prefix: string): string {
   const base = path.resolve(".tmp");
@@ -87,6 +89,11 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       update("native-root", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Holding" } });
       return;
     }
+    if (text === "DEFERRED_HOLD") {
+      update("native-root", { sessionUpdate: "tool_call", toolCallId: "job", title: "run_command",
+        name: "run_command", kind: "execute", status: "in_progress" });
+      return reply({ stopReason: "end_turn" });
+    }
     if (text === "DEFERRED_SCHEDULE") {
       mode = "deferred";
       update("native-root", {
@@ -146,7 +153,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
         predecessor = prev;
         return update("native-root", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Steer pending" } });
       }
-      if (text === "CRASH") process.exit(1);
+      if (text === "EXIT") process.exit(1);
       if (text === "LATE_HANDOFF") {
         update("native-root", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Awaiting release" } });
         const gate = setInterval(() => {
@@ -486,7 +493,13 @@ test("provider intercepts open-prompt steer on the wire without session/cancel a
   assert.equal(wireAfterRapid.some((entry) => entry.method === "session/cancel"), false);
 });
 
-async function heldTurn(t: TestContext, capabilities = ["prompt.message", "prompt.steer"], shim?: typeof runAcpProvider) {
+async function heldTurn(t: TestContext, capabilities = ["prompt.message", "prompt.steer"], options: {
+  runAcpProvider?: typeof runAcpProvider;
+  createTransport?: typeof createTransport;
+  sessionRegistry?: SessionRegistry;
+  initial?: string;
+} = {}) {
+  const { initial = "HOLD_OPEN", ...overrides } = options;
   const root = makeTempRoot("provider-held-");
   let conn: Awaited<ReturnType<ReturnType<typeof provider>["connect"]>> | undefined;
   t.after(async () => {
@@ -500,7 +513,7 @@ async function heldTurn(t: TestContext, capabilities = ["prompt.message", "promp
   conn = await provider({
     checkVersion: async () => "1.6.1",
     limits: { startup: 5000, cancel: 300 },
-    runAcpProvider: shim,
+    ...overrides,
   }).connect({
     versions: [1],
     capabilities,
@@ -508,28 +521,33 @@ async function heldTurn(t: TestContext, capabilities = ["prompt.message", "promp
   });
   const events: ProviderEvent[] = [];
   conn.onEvent((event) => events.push(event));
-  await conn.send({
-    type: "session.open", requestId: "open", sessionId: "s", history: "skip",
-    config: { cwd: root, env: {}, settings: {}, mcpServers: {}, persist: false },
-  });
-  await waitFor(events, e => e.type === "session.ready");
-  await conn.send({
-    type: "session.prompt", sessionId: "s",
-    prompt: {
-      clientMessageId: "initial", delivery: "auto",
-      input: { type: "message", content: [{ type: "text", text: "HOLD_OPEN" }] },
-    },
-  });
-  await waitFor(events, e => e.type === "timeline.item" && e.item.type === "assistant_message");
-  const steer = (text: string, clientMessageId = "steer") => conn.send({
-    type: "session.prompt", sessionId: "s",
+  const open = async (sessionId: string) => {
+    const from = events.length;
+    await conn.send({
+      type: "session.open", requestId: "open-" + sessionId, sessionId, history: "skip",
+      config: { cwd: root, env: {}, settings: {}, mcpServers: {}, persist: false },
+    });
+    await waitFor(events, e => e.type === "session.ready" && e.sessionId === sessionId, from);
+    await conn.send({
+      type: "session.prompt", sessionId,
+      prompt: {
+        clientMessageId: "initial", delivery: "auto",
+        input: { type: "message", content: [{ type: "text", text: initial }] },
+      },
+    });
+    await waitFor(events, e => e.type === "timeline.item" && e.sessionId === sessionId &&
+      e.item.type === (initial === "HOLD_OPEN" ? "assistant_message" : "tool_call"), from);
+  };
+  await open("s");
+  const steer = (text: string, clientMessageId = "steer", sessionId = "s") => conn.send({
+    type: "session.prompt", sessionId,
     prompt: {
       clientMessageId, delivery: "steer",
       input: { type: "message", content: [{ type: "text", text }] },
     },
   });
   const receipt = () => events.find(e => e.type === "session.prompt_result" && e.clientMessageId === "steer");
-  return { root, conn, events, steer, receipt };
+  return { root, conn, events, steer, receipt, open };
 }
 
 function assertFailedOnce(events: ProviderEvent[], clientMessageId: string) {
@@ -541,9 +559,9 @@ function assertFailedOnce(events: ProviderEvent[], clientMessageId: string) {
     e.item.clientMessageId === clientMessageId));
 }
 
-test("crash settles the active and queued steer once per ID, including duplicate admission", async t => {
+test("transport exit settles the active and queued steer once per ID, including duplicate admission", async t => {
   const { events, steer, root } = await heldTurn(t);
-  await Promise.all([steer("CRASH"), steer("CRASH"), steer("PRIVATE_QUEUED", "queued")]);
+  await Promise.all([steer("EXIT"), steer("EXIT"), steer("PRIVATE_QUEUED", "queued")]);
   await waitFor(events, e => e.type === "session.runtime_failed" || e.type === "session.closed");
   assertFailedOnce(events, "steer");
   assertFailedOnce(events, "queued");
@@ -553,14 +571,15 @@ test("crash settles the active and queued steer once per ID, including duplicate
 
 test("transport replacement settles before the old steer resolves and ignores its late success", async t => {
   let replace!: () => unknown;
-  const { root, events, steer } = await heldTurn(t, undefined, options => {
+  const shim: typeof runAcpProvider = options => {
     const connect = options.connector!;
     return runAcpProvider({ ...options, command: undefined, connector: async () => {
       // Re-enter only the public connector in this same open's async context.
       replace = AsyncResource.bind(connect);
       return connect();
     } });
-  });
+  };
+  const { root, events, steer } = await heldTurn(t, undefined, { runAcpProvider: shim });
   const sent = steer("LATE_HANDOFF");
   await waitFor(events, e => e.type === "timeline.item" && e.item.type === "assistant_message" &&
     e.item.text.includes("Awaiting release"));
@@ -570,6 +589,139 @@ test("transport replacement settles before the old steer resolves and ignores it
   writeFileSync(path.join(root, "wire-log.jsonl.release"), "");
   await waitFor(events, e => e.type === "session.turn" && e.state === "completed");
   assertFailedOnce(events, "steer");
+});
+
+test("pending steer IDs deduplicate on one transport but remain independent across sessions", async t => {
+  const { root, events, steer, open } = await heldTurn(t);
+  await open("other");
+  const first = steer("LATE_HANDOFF");
+  await waitFor(events, e => e.type === "timeline.item" && e.item.type === "assistant_message" &&
+    e.item.text.includes("Awaiting release"));
+  assert.equal(steer("duplicate"), first);
+  await steer("separate", "steer", "other");
+  const receipts = () => events.flatMap(e => e.type === "session.prompt_result" && e.clientMessageId === "steer"
+    ? [[e.sessionId, e.result.type]] : []);
+  assert.deepEqual(receipts(), [["other", "steer"]]);
+  writeFileSync(path.join(root, "wire-log.jsonl.release"), "");
+  await first;
+  assert.deepEqual(receipts(), [["other", "steer"], ["s", "steer"]]);
+  assert.equal(readWireLog(root).filter(e => e.method === "session/prompt").length, 4);
+});
+
+type Publish = (event: ProviderEvent) => void;
+function interceptEvents(wrap: (publish: Publish) => Publish): typeof runAcpProvider {
+  return options => {
+    const sdk = runAcpProvider(options);
+    return { ...sdk, async connect(request) {
+      const core = await sdk.connect(request);
+      return { ...core, onEvent: listener => core.onEvent(wrap(listener)) };
+    } };
+  };
+}
+
+test("a delayed SDK close blocks reuse even after transport cleanup, then permits wire steer", async t => {
+  const registry = new SessionRegistry();
+  const delayed: Array<() => void> = [];
+  const { conn, events, open, steer, receipt } = await heldTurn(t, undefined, {
+    sessionRegistry: registry,
+    runAcpProvider: interceptEvents(publish => e => {
+      if (e.type === "session.closed" || (e.type === "request.completed" && e.requestId === "close"))
+        delayed.push(AsyncResource.bind(() => publish(e)));
+      else publish(e);
+    }),
+  });
+  await conn.send({ type: "session.close", requestId: "close", sessionId: "s" });
+  // 0.17.3 already dropped the session while agy is still closing.
+  await assert.rejects(open("s"), /Session already exists: s/);
+  for (let i = 0; i < 200 && delayed.length < 2; i++) await sleep(10);
+  assert.equal(delayed.length, 2);
+  // Both SDKs now consider the ID free, but the provider has not seen the close.
+  await assert.rejects(open("s"), /Session already exists: s/);
+  delayed.forEach(deliver => deliver());
+  assert.equal(registry.get("s"), undefined);
+  await open("s");
+  assert.ok(registry.get("s"));
+  assert.equal(events.filter(e => e.type === "session.opened").length, 2);
+  await steer("new owner");
+  const result = receipt();
+  assert.ok(result?.type === "session.prompt_result" && result.result.type === "steer");
+});
+
+test("late terminal events from an old transport cannot retire a reopened session or its steer", async t => {
+  const registry = new SessionRegistry();
+  let late!: Publish;
+  const { conn, events, root, open, steer } = await heldTurn(t, undefined, {
+    sessionRegistry: registry,
+    runAcpProvider: interceptEvents(publish => e => {
+      // Model a failed close after process exit, with terminal notifications
+      // arriving later in the old close's async context.
+      if (e.type === "session.closed") late = AsyncResource.bind(publish);
+      else if (e.type === "request.completed" && e.requestId === "close")
+        publish({ type: "request.failed", requestId: e.requestId, error: { message: "close failed" } });
+      else publish(e);
+    }),
+  });
+  await conn.send({ type: "session.close", sessionId: "s", requestId: "close" });
+  await waitFor(events, e => e.type === "request.failed" && e.requestId === "close");
+  assert.equal(registry.get("s"), undefined);
+  await open("s");
+  const from = events.length;
+  const sent = steer("LATE_HANDOFF");
+  await waitFor(events, e => e.type === "timeline.item" && e.item.type === "assistant_message" &&
+    e.item.text.includes("Awaiting release"), from);
+  late({ type: "session.runtime_failed", sessionId: "s", error: { message: "old failure" } });
+  late({ type: "session.closed", sessionId: "s" });
+  assert.ok(registry.get("s"));
+  assert.ok(!events.slice(from).some(e => e.type === "session.closed" || e.type === "session.runtime_failed"));
+  assert.equal(steer("duplicate"), sent);
+  writeFileSync(path.join(root, "wire-log.jsonl.release"), "");
+  await sent;
+  assert.deepEqual(events.slice(from).flatMap(e => e.type === "session.prompt_result" ? [e.result.type] : []), ["steer"]);
+});
+
+test("late notices and failures cannot overwrite a reopened session's diagnostics", async t => {
+  let callbacks!: { notice(message: string): void; fail(message: string): void };
+  let publish!: Publish;
+  const { conn, events, open } = await heldTurn(t, undefined, {
+    runAcpProvider: interceptEvents(listener => (publish = listener)),
+    createTransport(...args) {
+      if (args[1].sessionId === "s") callbacks = { notice: args[2], fail: args[4]! };
+      return createTransport(...args);
+    },
+  });
+  const old = callbacks;
+  await conn.send({ type: "session.close", sessionId: "s", requestId: "close" });
+  await waitFor(events, e => e.type === "session.closed");
+  await open("s");
+  assert.notEqual(old, callbacks);
+  const from = events.length;
+  old.notice("old notice");
+  old.fail("old failure");
+  callbacks.notice("new notice");
+  callbacks.fail("new failure");
+  // A generic SDK error must be enriched only with the current transport's diagnosis.
+  publish({ type: "session.runtime_failed", sessionId: "s", error: { message: "Connection closed" } });
+  const failure = await waitFor(events, e => e.type === "session.runtime_failed", from);
+  assert.ok(failure.type === "session.runtime_failed");
+  assert.equal(failure.error.message, "new failure");
+  assert.deepEqual(events.slice(from).flatMap(e => e.type === "session.notice" ? [e.notice.title] : []), ["new notice"]);
+});
+
+test("ordinary SDK retirement forwards the replacement failure after session.closed", async t => {
+  const { conn, events, steer } = await heldTurn(t, undefined, { initial: "DEFERRED_HOLD" });
+  await sleep(60); // SDK drains tool notifications before entering deferred mode.
+  await steer("HOLD_OPEN");
+  await waitFor(events, e => e.type === "timeline.item" && e.item.type === "assistant_message" &&
+    e.item.text.includes("Waiting on workers"));
+  await conn.send({ type: "session.prompt", sessionId: "s", prompt: {
+    clientMessageId: "replacement", delivery: "auto",
+    input: { type: "message", content: [{ type: "text", text: "manual" }] },
+  } });
+  const closed = await waitFor(events, e => e.type === "session.closed" && e.sessionId === "s");
+  const failed = await waitFor(events, e => e.type === "session.prompt_result" && e.clientMessageId === "replacement");
+  assert.ok(failed.type === "session.prompt_result" && failed.sessionId === "s");
+  assert.ok(events.indexOf(closed) < events.indexOf(failed));
+  assertFailedOnce(events, "replacement");
 });
 
 test("unexpected steer rejection produces a safe failed receipt", async t => {

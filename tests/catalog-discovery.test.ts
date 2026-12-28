@@ -149,6 +149,12 @@ test("equivalent targets coalesce real SDK mock discovery, including subsequent 
     assert.equal(f.rows().filter(r => r.method === "session/new").length, round);
     assert.equal(f.rows().filter(r => r.method === "initialize").length, initialHandshakes + (round - 1) * 2);
   }
+  // Wait for the last probe's asynchronous finally { runtime.closeSession() }
+  // to reach the mock CLI before snapshotting rows.
+  const closeDeadline = Date.now() + 2000;
+  while (f.rows().filter(r => r.method === "session/close").length < 3 && Date.now() < closeDeadline)
+    await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(f.rows().filter(r => r.method === "session/close").length, 3);
   const workspace = f.targets[1];
   assert.ok(workspace.scope === "workspace");
   rmSync(workspace.cwd, { recursive: true });

@@ -475,16 +475,31 @@ test("concurrent calls and sessions never share schemas, arguments or event coun
   } finally { await Promise.all([a.close(), b.close()]); }
 });
 
-test("failed reserialization forwards the original direct body once without reporting a change", async () => {
+test("failed reserialization forwards the original direct body once without reporting a change", async (t) => {
   const events: CoercionEvent[] = [];
   const f = await fixture(({ rpc }, res) => ok(res, rpc!.id, {}), {
     firstRead: agentPreflight, onCoerced: e => events.push(e),
   });
   try {
-    // An extension outside the arguments exceeds JSON.stringify's stack, not the coercion budget.
-    const original = JSON.stringify(call("create_agent", { settings: "{}" })).slice(0, -1)
-      + ',"extension":' + "[".repeat(30000) + "0" + "]".repeat(30000) + "}";
-    assert.equal((await post(f.proxy, original)).status, 200);
+    const original = JSON.stringify({
+      ...call("create_agent", { settings: "{}" }),
+      extension: { failReserialize: true },
+    });
+    const realStringify = JSON.stringify;
+    let reserializeFailures = 0;
+    const mock = t.mock.method(JSON, "stringify", (value: unknown, ...rest: unknown[]) => {
+      if (value && typeof value === "object" && "extension" in value) {
+        reserializeFailures++;
+        throw new RangeError("simulated reserialization failure");
+      }
+      return (realStringify as (...args: unknown[]) => string)(value, ...rest);
+    });
+    try {
+      assert.equal((await post(f.proxy, original)).status, 200);
+    } finally {
+      mock.mock.restore();
+    }
+    assert.equal(reserializeFailures, 1);
     assert.deepEqual(f.seen.map(entry => entry.body), [original]);
     assert.deepEqual(events, []);
   } finally { await f.close(); }

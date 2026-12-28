@@ -200,7 +200,9 @@ test("job cache never writes through directory, helper or checksum links", async
     await assert.rejects(compileHelper(cache, stub), WindowsHelperError);
     assert.deepEqual(readdirSync(outside), ["untouched"]);
     assert.equal(readFileSync(marker, "utf8"), "safe");
-    rmSync(entry);
+    rmSync(entry, { recursive: folder });
+    assert.deepEqual(readdirSync(outside), ["untouched"]);
+    assert.equal(readFileSync(marker, "utf8"), "safe");
     await compileHelper(dir, stub);
   }
 });
